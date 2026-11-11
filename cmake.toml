@@ -188,6 +188,12 @@ compile-features = ["cxx_std_23"]
 link-libraries = ["nlohmann_json", "bddisasm"]
 cmake-after = """
 add_test(NAME compatibility-policy-tests COMMAND compatibility-policy-tests)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ue59-source-audit-tests COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/AuditUE59SourcesTests.py")
+    set_tests_properties(ue59-source-audit-tests PROPERTIES TIMEOUT 30)
+endif()
 add_test(NAME build-metadata-tests COMMAND powershell -NoProfile -NonInteractive
     -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/BuildMetadataTests.ps1")
 set_tests_properties(build-metadata-tests PROPERTIES TIMEOUT 120)
@@ -303,6 +309,30 @@ link-libraries = ["safetyhook"]
 cmake-after = """
 add_test(NAME input-hook-installation-tests COMMAND input-hook-installation-tests)
 set_tests_properties(input-hook-installation-tests PROPERTIES TIMEOUT 60)
+"""
+
+[target.ue59-native-d3d11-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/UE59NativeD3D11Tests.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d11"]
+cmake-after = """
+add_test(NAME ue59-native-d3d11-tests COMMAND ue59-native-d3d11-tests)
+set_tests_properties(ue59-native-d3d11-tests PROPERTIES TIMEOUT 30)
+"""
+
+[target.native-openxr-array-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/NativeOpenXRArrayTests.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d12", "dxgi"]
+cmake-after = """
+add_test(NAME native-openxr-array-tests COMMAND native-openxr-array-tests)
+set_tests_properties(native-openxr-array-tests PROPERTIES TIMEOUT 30)
 """
 
 [target.stalker2-native-policy-tests]

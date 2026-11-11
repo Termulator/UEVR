@@ -1,5 +1,9 @@
 #pragma once
 
+namespace uevr::ue59_native::dx11 {
+struct Binding;
+}
+
 #include <sdk/GalacticRacerRuntime.hpp>
 
 #include <memory>
@@ -39,6 +43,7 @@
 #include "Pre57SlateSafety.hpp"
 #include "GalacticRacerOwnedTexture.hpp"
 #include "utility/BufferedRTTextureCall.hpp"
+#include "Subnautica2BetaRenderTarget.hpp"
 #include "StupidNeverDiesUI.hpp"
 #include "NativeFrameDiagnostics.hpp"
 #include "Stalker2NativePolicy.hpp"
@@ -506,6 +511,7 @@ protected:
     uintptr_t texture_finalize_func{0};
     uintptr_t texture_extract_func{0};
     uintptr_t texture_finalize_callsite{0};
+    std::optional<uevr::subnautica2_beta::FinalizeOutput> subnautica2_beta_finalize_output;
     uintptr_t texture_extract_callsite{0};
 
     std::vector<uint8_t> texture_create_insn_bytes{};
@@ -875,6 +881,7 @@ public:
 
     struct NativeStereoFramePacket {
         std::shared_ptr<const VRRenderTargetManager_Base::SceneCaptureTargetSnapshot> capture{};
+        std::shared_ptr<const uevr::ue59_native::dx11::Binding> ue59_dx11_binding{};
         sdk::FSceneViewFamily* family{};
         sdk::FSceneView* left_view{};
         sdk::FSceneView* right_view{};
@@ -903,7 +910,9 @@ public:
     std::shared_ptr<const NativeStereoFramePacket> get_native_stereo_frame_packet_for_submit(
         int32_t render_frame, uevr::native_frame::Backend backend = uevr::native_frame::Backend::unknown,
         uevr::native_frame::Ticket* diagnostic_ticket = nullptr) const;
-    void note_native_stereo_frame_packet_consumed(uint64_t serial);
+    bool ue59_dx11_split_pending(int32_t render_frame) const;
+    void note_native_stereo_frame_packet_consumed(uint64_t serial,
+        const uevr::ue59_native::dx11::Binding* submitted_dx11_binding = nullptr);
     void reject_native_stereo_frame_packet(uint64_t serial, const char* detail);
     void sync_stalker2_native_experiment(bool enabled);
     uint64_t stalker2_native_epoch() const { return m_stalker2_native_packets.epoch(); }
@@ -1096,6 +1105,10 @@ public:
 
     uintptr_t get_scene_view_constructor_hook_target_address() const {
         return reinterpret_cast<uintptr_t>(m_sceneview_data.constructor_hook.target());
+    }
+
+    const std::vector<uint8_t>& get_scene_view_constructor_original_bytes() const {
+        return m_sceneview_data.constructor_hook.original_bytes();
     }
 
     uintptr_t get_slate_hook_target_address() const {
@@ -1537,6 +1550,7 @@ private:
 
     std::atomic<NativeStereoFixState> m_native_stereo_fix_state{NativeStereoFixState::Off};
     std::atomic<std::shared_ptr<const NativeStereoFramePacket>> m_native_stereo_frame_packet{};
+    std::atomic<uint64_t> m_ue59_dx11_split_clocks{UINT64_MAX};
     uevr::stalker2_native::PacketRing<NativeStereoFramePacket> m_stalker2_native_packets{};
     std::atomic_bool m_stalker2_native_experiment{};
     std::atomic<uint64_t> m_native_stereo_packet_serial{};
