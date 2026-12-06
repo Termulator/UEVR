@@ -4121,6 +4121,17 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             }
         }};
 
+        {
+            uint64_t diag_ui_w = 0; uint32_t diag_ui_h = 0;
+            if (m_game_ui_tex.texture.Get() != nullptr) {
+                const auto diag_desc = m_game_ui_tex.texture->GetDesc();
+                diag_ui_w = diag_desc.Width; diag_ui_h = diag_desc.Height;
+            }
+            SPDLOG_INFO_EVERY_N_SEC(5,
+                "[UI-DIAG] ui_copy: use_2d_screen={} ui_target={} afr={} right_eye_frame={} suppress={} ue58_blocked={} game_ui_tex={}x{}",
+                use_2d_screen, ui_target != nullptr, is_afr, is_right_eye_frame, suppress_ui_copy, ue58_ui_copy_blocked, diag_ui_w, diag_ui_h);
+        }
+
         if (suppress_ui_copy) {
             SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][debug] Skipping UI copy for perf isolation");
         } else {
@@ -5818,6 +5829,9 @@ bool D3D12Component::setup() {
         backbuffer_desc.Height == vr->get_hmd_height();
 
     spdlog::info("[VR] D3D12 Real backbuffer width: {}, height: {}, format: {}", real_backbuffer_desc.Width, real_backbuffer_desc.Height, (uint32_t)real_backbuffer_desc.Format);
+    spdlog::info("[UI-DIAG] real_backbuffer={}x{} scene_rt={}x{} hmd={}x{} afr={}",
+        real_backbuffer_desc.Width, real_backbuffer_desc.Height, backbuffer_desc.Width, backbuffer_desc.Height,
+        vr->get_hmd_width(), vr->get_hmd_height(), vr->is_using_afr());
 
     backbuffer_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     backbuffer_desc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
