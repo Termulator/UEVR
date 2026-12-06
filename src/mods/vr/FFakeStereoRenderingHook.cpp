@@ -41375,6 +41375,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         SPDLOG_ERROR("Failed to create UI texture!");
     } else {
         SPDLOG_INFO("Created UI texture at {:x}", (uintptr_t)out.texture);
+        SPDLOG_INFO("[UI-DIAG] UI texture requested size={}x{}", (uint32_t)size.x, (uint32_t)size.y);
         ue51_note_ui_created(out.texture, (uint32_t)size.x, (uint32_t)size.y);
     }
 
