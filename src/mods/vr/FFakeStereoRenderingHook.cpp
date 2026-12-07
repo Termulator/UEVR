@@ -20587,6 +20587,65 @@ void FFakeStereoRenderingHook::viewport_draw_hook(void* viewport, bool should_pr
     call_orig();
 }
 
+// [UI-DIAG] Passthrough probes for candidate FViewport vtable slots. They forward every argument
+// untouched and only log, so they cannot change behaviour; they show which slot the engine really calls
+// and what it returns, to identify FRenderTarget::GetRenderTargetTexture when detection falls back to a guess.
+namespace ui_diag_probe {
+constexpr size_t k_slots[2] = {2, 4};
+using ProbeFn = uintptr_t(*)(void*, void*, void*, void*);
+
+struct ProbeState {
+    std::unique_ptr<PointerHook> hook{};
+    std::atomic<uint64_t> calls{0};
+};
+
+inline ProbeState g_probe_state[2]{};
+
+template <size_t N>
+uintptr_t probe_hook(void* a, void* b, void* c, void* d) {
+    auto& state = g_probe_state[N];
+    const auto og = state.hook->get_original<ProbeFn>();
+    const auto ret = og(a, b, c, d);
+    const auto call_index = state.calls.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    if (call_index <= 4) {
+        const auto module_base = (uintptr_t)GetModuleHandleW(nullptr);
+        uintptr_t first_qword = 0;
+        uintptr_t second_qword = 0;
+
+        if (ret != 0 && !IsBadReadPtr((void*)ret, sizeof(uintptr_t))) {
+            first_qword = *(uintptr_t*)ret;
+
+            if (first_qword != 0 && !IsBadReadPtr((void*)first_qword, sizeof(uintptr_t))) {
+                second_qword = *(uintptr_t*)first_qword;
+            }
+        }
+
+        SPDLOG_INFO("[UI-DIAG][probe] slot {} call #{} ret={:x} *ret={:x} **ret={:x} (rva {:x}) b={:x}",
+            k_slots[N], call_index, ret, first_qword, second_qword,
+            second_qword >= module_base ? second_qword - module_base : 0, (uintptr_t)b);
+    }
+
+    SPDLOG_INFO_EVERY_N_SEC(5, "[UI-DIAG][probe] slot {} total calls so far: {}", k_slots[N], call_index);
+    return ret;
+}
+
+template <size_t N>
+void install_probe(void** vtable) {
+    if (g_probe_state[N].hook == nullptr) {
+        g_probe_state[N].hook = std::make_unique<PointerHook>(&vtable[k_slots[N]], reinterpret_cast<void*>(&probe_hook<N>));
+        SPDLOG_INFO("[UI-DIAG][probe] installed passthrough probe on slot {}", k_slots[N]);
+    }
+}
+
+// The slot that the real hook already occupies (detected or guessed) is skipped: that hook
+// already logs "FViewport::GetRenderTargetTexture called!" on its first call.
+inline void install_all(void** vtable, size_t occupied_slot) {
+    if (k_slots[0] != occupied_slot) { install_probe<0>(vtable); }
+    if (k_slots[1] != occupied_slot) { install_probe<1>(vtable); }
+}
+} // namespace ui_diag_probe
+
 // This function needs some more work for more rigorous filtering
 // However it does its job on the relevant titles
 // This is only used for the UI compatibility mode.
@@ -22195,15 +22254,34 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
         viewport != nullptr &&
         !dead_island_waiting_for_scene)
     {
-        if (g_hook->m_viewport_get_render_target_texture_hook == nullptr) {
-            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture...");
+        // The vtable index is looked up on the very first draw, before the viewport owns a render target,
+        // and a failed lookup silently falls back to slot 1, which is not GetRenderTargetTexture on UE5.5+
+        // (GetDisplayGamma at slot 6 there means GetRenderTargetTexture is slot 2). Retry about once per
+        // second instead of latching onto the guess.
+        static uint32_t s_get_rt_texture_attempts = 0;
+        static bool s_get_rt_texture_dumped = false;
+        const bool attempt_get_rt_texture_hook =
+            g_hook->m_viewport_get_render_target_texture_hook == nullptr &&
+            (s_get_rt_texture_attempts++ % 60) == 0 &&
+            s_get_rt_texture_attempts <= 60 * 180;
+
+        if (attempt_get_rt_texture_hook) {
+            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture... (attempt {})", s_get_rt_texture_attempts);
             void** vp_vtable = *(void***)viewport;
             sdk::FRenderTarget::update_offsets(viewport);
-            const auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            const bool render_target_texture_resolved = sdk::FRenderTarget::update_get_render_target_texture_index(viewport);
+            auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            const auto display_gamma_index = sdk::FRenderTarget::get_display_gamma_index();
+
+            if (!render_target_texture_resolved && display_gamma_index && *display_gamma_index == 6) {
+                SPDLOG_WARN("[UI-DIAG] FRenderTarget::GetRenderTargetTexture index not resolved yet (UE5.5+ layout); deferring hook instead of using the default guess");
+                render_target_texture_index = std::nullopt;
+            }
 
             // [UI-DIAG] Read-only dump of the first FViewport vtable slots so the correct
             // GetRenderTargetTexture slot can be identified if the detected one is a fallback guess.
-            {
+            if (!s_get_rt_texture_dumped || render_target_texture_index) {
+                s_get_rt_texture_dumped = true;
                 const auto module_base = (uintptr_t)GetModuleHandleW(nullptr);
                 for (size_t slot = 0; slot < 12; ++slot) {
                     const auto fn = (uintptr_t)vp_vtable[slot];
@@ -22217,6 +22295,8 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 SPDLOG_INFO("[UI-DIAG][vtable] detected GetRenderTargetTexture index = {}",
                     render_target_texture_index ? (int)*render_target_texture_index : -1);
             }
+
+            ui_diag_probe::install_all(vp_vtable, render_target_texture_index ? (size_t)*render_target_texture_index : (size_t)-1);
 
             if (render_target_texture_index) {
                 g_hook->m_viewport_get_render_target_texture_hook =
