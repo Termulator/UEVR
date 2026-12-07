@@ -376,15 +376,6 @@ bool is_pbz_ue574_dx12_current_game() {
     return exact_game;
 }
 
-bool is_from_another_world_current_game() {
-    static const bool result = []() {
-        const auto exe_path = utility::get_module_pathw(utility::get_executable());
-        return exe_path && uevr::from_another_world::is_executable_path(*exe_path);
-    }();
-
-    return result;
-}
-
 bool is_paradox_drive_ue58_dx12_current_game() {
     if (g_framework == nullptr || !g_framework->is_dx12()) { return false; }
     static const bool exact_game = [] {
@@ -393,6 +384,15 @@ bool is_paradox_drive_ue58_dx12_current_game() {
             sdk::get_file_version_info().dwFileVersionMS);
     }();
     return exact_game;
+}
+
+bool is_from_another_world_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && uevr::from_another_world::is_executable_path(*exe_path);
+    }();
+
+    return result;
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> acquire_scene_target_resource(
