@@ -20587,6 +20587,41 @@ void FFakeStereoRenderingHook::viewport_draw_hook(void* viewport, bool should_pr
     call_orig();
 }
 
+// On UE5.5+ the FRenderTarget vtable has GetDisplayGamma at slot 6 and GetRenderTargetTexture at slot 2, but the
+// SDK lookup can fail on the first draw and silently fall back to slot 1, which the engine never calls. Before
+// trusting slot 2 this calls it once as a plain getter and checks that it yields a reference to a texture object
+// whose vtable lives inside the game executable (the same shape every validated UE5.5 title returns).
+static bool validate_viewport_render_target_texture_slot(void** vtable, void* viewport, size_t slot) {
+    if (vtable == nullptr || viewport == nullptr || vtable[slot] == nullptr) {
+        return false;
+    }
+
+    using GetterFn = FRHITexture2D** (*)(void*);
+    FRHITexture2D** texture_ref = nullptr;
+
+    __try {
+        texture_ref = reinterpret_cast<GetterFn>(vtable[slot])(viewport);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (texture_ref == nullptr || IsBadReadPtr(texture_ref, sizeof(void*))) {
+        return false;
+    }
+
+    const auto texture = reinterpret_cast<uintptr_t*>(*texture_ref);
+
+    if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
+        return false;
+    }
+
+    const auto module_base = (uintptr_t)utility::get_executable();
+    const auto module_size = utility::get_module_size(utility::get_executable()).value_or(0);
+    const auto texture_vtable = *texture;
+
+    return module_size != 0 && texture_vtable >= module_base && texture_vtable < module_base + module_size;
+}
+
 // This function needs some more work for more rigorous filtering
 // However it does its job on the relevant titles
 // This is only used for the UI compatibility mode.
@@ -22195,15 +22230,39 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
         viewport != nullptr &&
         !dead_island_waiting_for_scene)
     {
-        if (g_hook->m_viewport_get_render_target_texture_hook == nullptr) {
-            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture...");
+        // Retry about once per second (for up to three minutes) instead of latching onto a bad guess: the
+        // viewport has no render target yet on the very first draw.
+        static uint32_t s_get_rt_texture_attempts = 0;
+        static bool s_get_rt_texture_dumped = false;
+        const bool attempt_get_rt_texture_hook =
+            g_hook->m_viewport_get_render_target_texture_hook == nullptr &&
+            (s_get_rt_texture_attempts++ % 60) == 0 &&
+            s_get_rt_texture_attempts <= 60 * 180;
+
+        if (attempt_get_rt_texture_hook) {
+            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture... (attempt {})", s_get_rt_texture_attempts);
             void** vp_vtable = *(void***)viewport;
             sdk::FRenderTarget::update_offsets(viewport);
-            const auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            const auto display_gamma_index = sdk::FRenderTarget::get_display_gamma_index();
+
+            // Default fallback on the UE5.5+ layout: GetRenderTargetTexture is really slot 2.
+            if (display_gamma_index && *display_gamma_index == 6 &&
+                render_target_texture_index && *render_target_texture_index == 1)
+            {
+                if (validate_viewport_render_target_texture_slot(vp_vtable, viewport, 2)) {
+                    SPDLOG_INFO("[UI-DIAG] Slot 1 is the SDK fallback guess; slot 2 validated as FViewport::GetRenderTargetTexture, using it");
+                    render_target_texture_index = 2;
+                } else {
+                    SPDLOG_WARN("[UI-DIAG] Slot 1 is the SDK fallback guess and slot 2 is not valid yet; deferring the hook and retrying");
+                    render_target_texture_index = std::nullopt;
+                }
+            }
 
             // [UI-DIAG] Read-only dump of the first FViewport vtable slots so the correct
             // GetRenderTargetTexture slot can be identified if the detected one is a fallback guess.
-            {
+            if (!s_get_rt_texture_dumped || render_target_texture_index) {
+                s_get_rt_texture_dumped = true;
                 const auto module_base = (uintptr_t)GetModuleHandleW(nullptr);
                 for (size_t slot = 0; slot < 12; ++slot) {
                     const auto fn = (uintptr_t)vp_vtable[slot];
