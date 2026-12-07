@@ -37,6 +37,7 @@
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "GalacticRacerRenderTargets.hpp"
 #include "PhantomBladeZeroNative.hpp"
+#include "FromAnotherWorldRHI.hpp"
 #include "UE58NativeFix.hpp"
 #include "DispatchMovie.hpp"
 #include "DispatchMovieD3D12.hpp"
@@ -385,6 +386,15 @@ bool is_paradox_drive_ue58_dx12_current_game() {
     return exact_game;
 }
 
+bool is_from_another_world_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && uevr::from_another_world::is_executable_path(*exe_path);
+    }();
+
+    return result;
+}
+
 Microsoft::WRL::ComPtr<ID3D12Resource> acquire_scene_target_resource(
     VR* vr,
     const char* consumer,
@@ -586,6 +596,20 @@ Microsoft::WRL::ComPtr<ID3D12Resource> acquire_scene_target_resource(
     const auto ue4_texture = rtm->get_render_target();
     if (ue4_texture == nullptr) {
         return nullptr;
+    }
+
+    if (is_from_another_world_current_game()) {
+        // This game's FRHITexture vtable slot 5 is a null stub, so the generic
+        // get_native_resource() cannot be trusted. Read the verified layout instead
+        // ([[tex+0x178]+0x20]); this executes no game code and fails closed to null.
+        const uevr::from_another_world::Memory memory{nullptr, [](void*, uintptr_t address, void* out, size_t size) {
+            SIZE_T bytes_read{};
+            return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), out, size, &bytes_read) != FALSE &&
+                   bytes_read == size;
+        }};
+
+        return reinterpret_cast<ID3D12Resource*>(
+            uevr::from_another_world::native_resource_address(memory, reinterpret_cast<uintptr_t>(ue4_texture)));
     }
 
     return (ID3D12Resource*)ue4_texture->get_native_resource();
@@ -4097,6 +4121,17 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             }
         }};
 
+        {
+            uint64_t diag_ui_w = 0; uint32_t diag_ui_h = 0;
+            if (m_game_ui_tex.texture.Get() != nullptr) {
+                const auto diag_desc = m_game_ui_tex.texture->GetDesc();
+                diag_ui_w = diag_desc.Width; diag_ui_h = diag_desc.Height;
+            }
+            SPDLOG_INFO_EVERY_N_SEC(5,
+                "[UI-DIAG] ui_copy: use_2d_screen={} ui_target={} afr={} right_eye_frame={} suppress={} ue58_blocked={} game_ui_tex={}x{}",
+                use_2d_screen, ui_target != nullptr, is_afr, is_right_eye_frame, suppress_ui_copy, ue58_ui_copy_blocked, diag_ui_w, diag_ui_h);
+        }
+
         if (suppress_ui_copy) {
             SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][debug] Skipping UI copy for perf isolation");
         } else {
@@ -5794,6 +5829,9 @@ bool D3D12Component::setup() {
         backbuffer_desc.Height == vr->get_hmd_height();
 
     spdlog::info("[VR] D3D12 Real backbuffer width: {}, height: {}, format: {}", real_backbuffer_desc.Width, real_backbuffer_desc.Height, (uint32_t)real_backbuffer_desc.Format);
+    spdlog::info("[UI-DIAG] real_backbuffer={}x{} scene_rt={}x{} hmd={}x{} afr={}",
+        real_backbuffer_desc.Width, real_backbuffer_desc.Height, backbuffer_desc.Width, backbuffer_desc.Height,
+        vr->get_hmd_width(), vr->get_hmd_height(), vr->is_using_afr());
 
     backbuffer_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     backbuffer_desc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
