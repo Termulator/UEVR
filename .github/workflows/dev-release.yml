@@ -19,6 +19,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Update UESDK to branch tip
+        shell: bash
         env:
           GH_PAT: ${{ secrets.PAT_TOKEN }}
         run: |
