@@ -7328,9 +7328,11 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
     constexpr std::array<uintptr_t, 3> desc_offsets{0x20, 0xe0, 0xf0};
 
     for (const auto desc_offset : desc_offsets) {
+        // [Fipetopia] This UE5.5 build uses the UE5.6-style FRHITextureDesc at +0xe0.
         if (desc_offset == 0xe0 &&
             !is_ue_5_6_dx12_backend() &&
-            !is_ue58_dx12_backend())
+            !is_ue58_dx12_backend() &&
+            !fipetopia_is_current_game())
         {
             continue;
         }
@@ -7433,6 +7435,10 @@ bool ue55_dx12_try_get_native_resource_direct(
         // build slot 4 is a hidden-sret bindless getter, not a native resource.
         direct_slots = {uevr::sw_zero_company::native_resource_slot, 0ull};
         direct_slot_count = 1;
+    } else if (*desc_offset == 0xe0 && fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) {
+        // [Fipetopia] Confirmed from its log: GetNativeResource is slot 6 on this build.
+        direct_slots = {6ull, 7ull};
+        direct_slot_count = 2;
     } else if (*desc_offset == 0xe0) {
         // Confirmed from Redemption's UE5.6 FD3D12Texture vtable/PDB.
         direct_slots = {7ull, 0ull};
