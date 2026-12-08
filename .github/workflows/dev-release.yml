@@ -22,6 +22,7 @@ jobs:
         env:
           GH_PAT: ${{ secrets.PAT_TOKEN }}
         run: |
+          echo "PAT length: ${#GH_PAT}"
           git config --global url."https://x-access-token:${GH_PAT}@github.com/".insteadOf "https://github.com/"
           git submodule update --init --remote dependencies/submodules/UESDK
       - name: Configure CMake
