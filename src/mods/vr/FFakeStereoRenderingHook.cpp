@@ -21567,6 +21567,24 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
             native_height == expected_height;
 
         if (!expected_extent) {
+            // [Fipetopia] The game renders a secondary scene (a ~1140x1590 render-to-texture
+            // view family) every frame through FSceneViewFamily::RenderTarget. Treating it as a
+            // rejected main target reset the observation and cleared the adopted VR target every
+            // frame, leaving D3D12 with a null back buffer and causing stutter. Ignore it here;
+            // the main viewport's own Draw viewport source still retires stale targets below.
+            if (fipetopia_ue55_dx12_viewport_adoption && current_target != nullptr &&
+                source != nullptr && std::strcmp(source, "FSceneViewFamily::RenderTarget") == 0)
+            {
+                SPDLOG_INFO_EVERY_N_SEC(
+                    5,
+                    "{} [Fipetopia] Ignoring secondary non-VR-sized scene view target {:x} [{}x{}] so the adopted VR target is kept",
+                    log_prefix,
+                    (uintptr_t)candidate,
+                    native_width,
+                    native_height);
+                return;
+            }
+
             rtm->reset_ue58_scene_target_observation();
 
             if (sw_zero_company_ue56_dx12_viewport_adoption) {
