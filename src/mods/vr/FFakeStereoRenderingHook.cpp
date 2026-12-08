@@ -2501,6 +2501,29 @@ bool sw_zero_company_ue56_is_current_game() {
     return result;
 }
 
+bool fipetopia_is_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+
+        if (!exe_path) {
+            return false;
+        }
+
+        auto lowered = *exe_path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+
+        return lowered.ends_with(L"\\fipetopia.exe") ||
+               lowered.ends_with(L"/fipetopia.exe") ||
+               lowered.ends_with(L"\\fipetopia-win64-shipping.exe") ||
+               lowered.ends_with(L"/fipetopia-win64-shipping.exe") ||
+               lowered == L"fipetopia.exe";
+    }();
+
+    return result;
+}
+
 bool bodycam_ue554_is_current_game() {
     static const bool result = []() {
         const auto executable = utility::get_executable();
@@ -20926,6 +20949,11 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
     const bool is_goweday_post_draw = goweday_viewport_adoption && source != nullptr &&
         std::strcmp(source, "UGameViewportClient::Draw post") == 0;
     if (goweday_viewport_adoption && !is_goweday_post_draw) { return; }
+    // [Fipetopia] Generic UE5.5 D3D12 title that is not on any other profile. Adopt the
+    // engine-owned VR-sized FSceneViewport target through the same size-gated path that
+    // Dead Island 2 uses, instead of failing closed with "not adopting it yet".
+    const bool fipetopia_ue55_dx12_viewport_adoption =
+        fipetopia_is_current_game() && is_ue_5_5_dx12_backend();
     const bool stalker2_ue55_dx12_viewport_observation =
         stalker2_uses_ue55_draw_windows_array_layout() && g_framework->is_dx12();
     bool allow_scene_viewport_rt_adoption =
@@ -20934,7 +20962,8 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         pokemon_emerald_ue56_dx12_viewport_adoption ||
         sw_zero_company_ue56_dx12_viewport_adoption ||
         from_another_world_ue56_dx12_viewport_adoption ||
-        bodycam_ue554_dx12_viewport_adoption || goweday_viewport_adoption || ffrs_viewport_adoption;
+        bodycam_ue554_dx12_viewport_adoption || goweday_viewport_adoption || ffrs_viewport_adoption ||
+        fipetopia_ue55_dx12_viewport_adoption;
     const auto log_prefix = ffrs_viewport_adoption ? "[FFRS][UE5.6.1][RT]" :
         goweday_viewport_adoption ? "[GoWEDay][UE5.6.1][RT]" : bodycam_ue554_dx12_viewport_adoption
         ? "[Bodycam][UE5.5.4][RT]"
@@ -21071,6 +21100,7 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         std::strcmp(source, "UGameViewportClient::Draw viewport") == 0;
     const bool is_bodycam_viewport_refresh = bodycam_ue554_dx12_viewport_adoption;
     const bool is_stalker2_viewport_refresh = stalker2_ue55_synced_viewport_adoption;
+    const bool is_fipetopia_viewport_refresh = fipetopia_ue55_dx12_viewport_adoption;
 
     if (!everspace2_direct_observation &&
         current_target != nullptr &&
@@ -21084,7 +21114,8 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         !is_goweday_post_draw &&
         !is_ffrs_post_draw &&
         !is_bodycam_viewport_refresh &&
-        !is_stalker2_viewport_refresh)
+        !is_stalker2_viewport_refresh &&
+        !is_fipetopia_viewport_refresh)
     {
         return;
     }
@@ -21505,7 +21536,8 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         from_another_world_ue56_dx12_viewport_adoption ||
         bodycam_ue554_dx12_viewport_adoption ||
         goweday_viewport_adoption || ffrs_viewport_adoption ||
-        stalker2_ue55_synced_viewport_adoption)
+        stalker2_ue55_synced_viewport_adoption ||
+        fipetopia_ue55_dx12_viewport_adoption)
     {
         // Dead Island keeps its engine-owned side-by-side target in Synced
         // Sequential. Only Naruto transitions to a single-eye source in AFR.
