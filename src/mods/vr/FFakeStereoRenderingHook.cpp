@@ -7362,7 +7362,8 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
         if (desc_offset == 0xe0 &&
             !is_ue_5_6_dx12_backend() &&
             !is_ue58_dx12_backend() &&
-            !fipetopia_is_current_game())
+            !fipetopia_is_current_game() &&
+            !(pdps_is_current_game() && is_ue_5_7_or_newer()))
         {
             continue;
         }
@@ -7396,6 +7397,45 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
         }
 
         return desc_offset;
+    }
+
+    // [PDPS] UE5.7 build: the FRHITextureDesc is not at a known UE5.5/5.6 offset. Scan a bounded
+    // window with the same strict validation, and dump the object once so the real layout shows
+    // up in the log if nothing matches.
+    if (pdps_is_current_game() && is_ue_5_7_or_newer() && !IsBadReadPtr((void*)texture_address, 0x180)) {
+        auto looks_like_desc = [&](uintptr_t desc_offset) {
+            const auto ex = *(const int32_t*)(texture_address + desc_offset + 0x24);
+            const auto ey = *(const int32_t*)(texture_address + desc_offset + 0x28);
+            const auto mips = *(const uint8_t*)(texture_address + desc_offset + 0x30);
+            const auto samples = *(const uint8_t*)(texture_address + desc_offset + 0x31);
+            const auto dim = *(const uint8_t*)(texture_address + desc_offset + 0x32);
+            const auto fmt = *(const uint8_t*)(texture_address + desc_offset + 0x33);
+            return ex > 0 && ey > 0 && ex <= 65536 && ey <= 65536 && mips > 0 && mips <= 32 &&
+                   (samples == 1 || samples == 2 || samples == 4 || samples == 8 || samples == 16) &&
+                   dim <= 8 && fmt != 0 && fmt <= 128;
+        };
+
+        for (uintptr_t desc_offset = 0x08; desc_offset <= 0x140; desc_offset += 0x08) {
+            if (desc_offset == 0x20 || desc_offset == 0xe0 || desc_offset == 0xf0) {
+                continue;
+            }
+
+            if (looks_like_desc(desc_offset)) {
+                SPDLOG_WARN_ONCE("[PDPS][UE5.7] FRHITextureDesc found at scanned offset 0x{:x} for {:x}",
+                    desc_offset, texture_address);
+                return desc_offset;
+            }
+        }
+
+        static std::atomic<int> pdps_dump_count{0};
+        if (pdps_dump_count.fetch_add(1) < 3) {
+            SPDLOG_WARN("[PDPS][UE5.7][TexDump] no descriptor found; candidate {:x} vtable={:x}",
+                texture_address, *(uintptr_t*)texture_address);
+            for (uintptr_t off = 0; off < 0x180; off += 0x20) {
+                const auto* q = (const uint64_t*)(texture_address + off);
+                SPDLOG_WARN("[PDPS][UE5.7][TexDump] +0x{:03x}: {:016x} {:016x} {:016x} {:016x}", off, q[0], q[1], q[2], q[3]);
+            }
+        }
     }
 
     return std::nullopt;
@@ -7446,7 +7486,7 @@ bool ue55_dx12_try_get_native_resource_direct(
         return false;
     }
 
-    std::array<size_t, 2> direct_slots{};
+    std::array<size_t, 4> direct_slots{};
     size_t direct_slot_count = 2;
     const uevr::sw_zero_company::BinaryLayout* exact_swzc_layout{};
 
@@ -7465,6 +7505,12 @@ bool ue55_dx12_try_get_native_resource_direct(
         // build slot 4 is a hidden-sret bindless getter, not a native resource.
         direct_slots = {uevr::sw_zero_company::native_resource_slot, 0ull};
         direct_slot_count = 1;
+    } else if (pdps_is_current_game() && is_ue_5_7_or_newer()) {
+        // [PDPS] GetNativeResource slot is not known for this UE5.7 build. Only the getter's
+        // read-only path is interpreted below, so listing neighbours is safe; the first slot
+        // that yields a real D3D12 resource wins.
+        direct_slots = {6ull, 7ull, 5ull, 4ull};
+        direct_slot_count = 4;
     } else if (*desc_offset == 0xe0 && fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) {
         // [Fipetopia] Confirmed from its log: GetNativeResource is slot 6 on this build.
         direct_slots = {6ull, 7ull};
