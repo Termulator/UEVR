@@ -8,6 +8,7 @@
 #include <asmjit/asmjit.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -6806,7 +6807,7 @@ struct StupidNeverDiesSlateScope {
 };
 thread_local StupidNeverDiesSlateScope g_stupid_never_dies_slate_scope{};
 
-bool supports_ue55_dedicated_ui_target_for_current_game() {
+bool supports_ue55_dedicated_ui_target_builtin() {
     // Halloween uses the same RegisterExternalTexture ABI, but its UE5.7
     // input structure is parsed separately before the legacy Slate path.
     if (halloween_ue574_dx12_runtime()) { return true; }
@@ -6841,6 +6842,126 @@ bool supports_ue55_dedicated_ui_target_for_current_game() {
         g_framework != nullptr &&
         g_framework->is_dx12() &&
         !is_ue_5_7_or_newer();
+}
+
+// Optional per-game opt-in/out file: <persistent dir>\profile_overrides.txt
+// key=value lines, '#' comments. Read once. Supported keys:
+//   slate_output_redirect = true|false   force the Slate output redirect on/off for this game
+//   viewport_adoption     = true|false   force FSceneViewport render target adoption on/off (UE5.5/5.6)
+//   scene_target_fallback = auto|off     generic UE5.7 scene target recovery (default auto)
+// Overrides never bypass the validation done by the hooks themselves.
+struct ProfileOverrides {
+    std::optional<bool> slate_output_redirect{};
+    std::optional<bool> viewport_adoption{};
+    bool scene_target_fallback_off{false};
+};
+
+const ProfileOverrides& profile_overrides() {
+    static const ProfileOverrides result = []() {
+        ProfileOverrides overrides{};
+
+        try {
+            const auto path = Framework::get_persistent_dir("profile_overrides.txt");
+            std::ifstream file(path);
+
+            if (!file.is_open()) {
+                return overrides;
+            }
+
+            const auto trim = [](std::string text) {
+                const auto first = text.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos) {
+                    return std::string{};
+                }
+                const auto last = text.find_last_not_of(" \t\r\n");
+                return text.substr(first, last - first + 1);
+            };
+            const auto lower = [](std::string text) {
+                std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+                    return (char)std::tolower(ch);
+                });
+                return text;
+            };
+            const auto parse_bool = [](const std::string& value) -> std::optional<bool> {
+                if (value == "true" || value == "1" || value == "on" || value == "yes") {
+                    return true;
+                }
+                if (value == "false" || value == "0" || value == "off" || value == "no") {
+                    return false;
+                }
+                return std::nullopt;
+            };
+
+            std::string line;
+            while (std::getline(file, line)) {
+                line = trim(line);
+                if (line.empty() || line[0] == '#') {
+                    continue;
+                }
+
+                const auto eq = line.find('=');
+                if (eq == std::string::npos) {
+                    continue;
+                }
+
+                const auto key = lower(trim(line.substr(0, eq)));
+                const auto value = lower(trim(line.substr(eq + 1)));
+
+                if (key == "slate_output_redirect") {
+                    overrides.slate_output_redirect = parse_bool(value);
+                } else if (key == "viewport_adoption") {
+                    overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "scene_target_fallback") {
+                    overrides.scene_target_fallback_off = parse_bool(value) == std::optional<bool>{false};
+                } else {
+                    SPDLOG_WARN("[ProfileOverrides] Ignoring unknown key '{}'", key);
+                }
+            }
+
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+                path.string(),
+                overrides.slate_output_redirect ? (*overrides.slate_output_redirect ? "true" : "false") : "unset",
+                overrides.viewport_adoption ? (*overrides.viewport_adoption ? "true" : "false") : "unset",
+                overrides.scene_target_fallback_off ? "off" : "auto");
+        } catch (...) {
+        }
+
+        return overrides;
+    }();
+
+    return result;
+}
+
+// True for every game that already has its own built-in profile. The generic fallbacks below
+// never run for these, so working profiles keep behaving exactly as before.
+bool is_known_profile_game() {
+    return supports_ue55_dedicated_ui_target_builtin() ||
+        goweday_ue561_dx12_runtime() ||
+        subnautica2_beta_dx12_runtime() ||
+        dead_island_2_ue425_is_current_game() ||
+        pdps_is_current_game() ||
+        fipetopia_is_current_game();
+}
+
+bool scene_target_fallback_enabled() {
+    return !profile_overrides().scene_target_fallback_off;
+}
+
+bool supports_ue55_dedicated_ui_target_for_current_game() {
+    const auto& overrides = profile_overrides();
+
+    if (overrides.slate_output_redirect.has_value()) {
+        if (!*overrides.slate_output_redirect) {
+            return false;
+        }
+
+        if (g_framework != nullptr && g_framework->is_dx12()) {
+            SPDLOG_INFO_ONCE("[ProfileOverrides] slate_output_redirect=true: enabling the Slate output redirect for this game");
+            return true;
+        }
+    }
+
+    return supports_ue55_dedicated_ui_target_builtin();
 }
 
 bool supports_dedicated_ui_target_for_current_game() {
@@ -7349,7 +7470,11 @@ std::mutex g_sw_zero_company_dedicated_ui_lifetime_mutex{};
 std::vector<SWZeroCompanyDedicatedUITargetPin> g_sw_zero_company_retained_dedicated_ui_targets{};
 std::atomic<FRHITexture2D*> g_sw_zero_company_active_dedicated_ui_target{};
 
-std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
+std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture, bool* used_fallback = nullptr) {
+    if (used_fallback != nullptr) {
+        *used_fallback = false;
+    }
+
     if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
         return std::nullopt;
     }
@@ -7402,7 +7527,15 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
     // [PDPS] UE5.7 build: the FRHITextureDesc is not at a known UE5.5/5.6 offset. Scan a bounded
     // window with the same strict validation, and dump the object once so the real layout shows
     // up in the log if nothing matches.
-    if (pdps_is_current_game() && is_ue_5_7_or_newer() && !IsBadReadPtr((void*)texture_address, 0x180)) {
+    // Generic version of the same fallback: only reached when every known offset above failed
+    // (so a texture that already resolves today is never affected) and only for games that have
+    // no built-in profile. The same strict validation applies.
+    const bool generic_desc_fallback = !is_known_profile_game() && g_framework != nullptr &&
+        g_framework->is_dx12() &&
+        (is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend() || is_ue_5_7_or_newer());
+
+    if (((pdps_is_current_game() && is_ue_5_7_or_newer()) || generic_desc_fallback) &&
+        !IsBadReadPtr((void*)texture_address, 0x180)) {
         auto looks_like_desc = [&](uintptr_t desc_offset) {
             const auto ex = *(const int32_t*)(texture_address + desc_offset + 0x24);
             const auto ey = *(const int32_t*)(texture_address + desc_offset + 0x28);
@@ -7416,24 +7549,27 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
         };
 
         for (uintptr_t desc_offset = 0x08; desc_offset <= 0x140; desc_offset += 0x08) {
-            if (desc_offset == 0x20 || desc_offset == 0xe0 || desc_offset == 0xf0) {
+            if (desc_offset == 0x20 || desc_offset == 0xf0) {
                 continue;
             }
 
             if (looks_like_desc(desc_offset)) {
-                SPDLOG_WARN_ONCE("[PDPS][UE5.7] FRHITextureDesc found at scanned offset 0x{:x} for {:x}",
+                SPDLOG_WARN_ONCE("[DescFallback] FRHITextureDesc found at scanned offset 0x{:x} for {:x}",
                     desc_offset, texture_address);
+                if (used_fallback != nullptr) {
+                    *used_fallback = true;
+                }
                 return desc_offset;
             }
         }
 
         static std::atomic<int> pdps_dump_count{0};
         if (pdps_dump_count.fetch_add(1) < 3) {
-            SPDLOG_WARN("[PDPS][UE5.7][TexDump] no descriptor found; candidate {:x} vtable={:x}",
+            SPDLOG_WARN("[DescFallback][TexDump] no descriptor found; candidate {:x} vtable={:x}",
                 texture_address, *(uintptr_t*)texture_address);
             for (uintptr_t off = 0; off < 0x180; off += 0x20) {
                 const auto* q = (const uint64_t*)(texture_address + off);
-                SPDLOG_WARN("[PDPS][UE5.7][TexDump] +0x{:03x}: {:016x} {:016x} {:016x} {:016x}", off, q[0], q[1], q[2], q[3]);
+                SPDLOG_WARN("[DescFallback][TexDump] +0x{:03x}: {:016x} {:016x} {:016x} {:016x}", off, q[0], q[1], q[2], q[3]);
             }
         }
     }
@@ -7479,7 +7615,8 @@ bool ue55_dx12_try_get_native_resource_direct(
         return false;
     }
 
-    const auto desc_offset = ue55_find_texture_desc_offset(texture);
+    bool desc_fallback_used = false;
+    const auto desc_offset = ue55_find_texture_desc_offset(texture, &desc_fallback_used);
     if (!desc_offset) {
         SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.5][SlateUI] refusing {} candidate without a UE5.5/5.6 FRHITextureDesc: tex={:x}",
             source != nullptr ? source : "<unknown>", (uintptr_t)texture);
@@ -7509,6 +7646,11 @@ bool ue55_dx12_try_get_native_resource_direct(
         // [PDPS] GetNativeResource slot is not known for this UE5.7 build. Only the getter's
         // read-only path is interpreted below, so listing neighbours is safe; the first slot
         // that yields a real D3D12 resource wins.
+        direct_slots = {6ull, 7ull, 5ull, 4ull};
+        direct_slot_count = 4;
+    } else if (desc_fallback_used) {
+        // Descriptor found by the generic scan: the virtual ABI is unknown. Only the getter's
+        // read-only path is interpreted below, so trying neighbouring slots is safe.
         direct_slots = {6ull, 7ull, 5ull, 4ull};
         direct_slot_count = 4;
     } else if (*desc_offset == 0xe0 && fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) {
@@ -21035,8 +21177,11 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
     // [Fipetopia] Generic UE5.5 D3D12 title that is not on any other profile. Adopt the
     // engine-owned VR-sized FSceneViewport target through the same size-gated path that
     // Dead Island 2 uses, instead of failing closed with "not adopting it yet".
+    const bool override_viewport_adoption = profile_overrides().viewport_adoption.value_or(false) &&
+        g_framework != nullptr && g_framework->is_dx12() &&
+        (is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend());
     const bool fipetopia_ue55_dx12_viewport_adoption =
-        fipetopia_is_current_game() && is_ue_5_5_dx12_backend();
+        (fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) || override_viewport_adoption;
     const bool stalker2_ue55_dx12_viewport_observation =
         stalker2_uses_ue55_draw_windows_array_layout() && g_framework->is_dx12();
     bool allow_scene_viewport_rt_adoption =
@@ -21107,6 +21252,9 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
     }
 
     allow_scene_viewport_rt_adoption |= stalker2_ue55_synced_viewport_adoption;
+    if (profile_overrides().viewport_adoption.has_value() && !*profile_overrides().viewport_adoption) {
+        allow_scene_viewport_rt_adoption = false;
+    }
 
     auto rtm = get_render_target_manager();
 
@@ -41852,59 +42000,6 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
         }
     }
 
-    // [PDPS] On this UE5.7 D3D12 build the finalize hook's output ref stays null, so the scene
-    // target was never set (black screen: no back buffer). The register arguments still hold the
-    // real VR-sized scene texture ([3808x1200] in the log), which was only ever offered as a UI
-    // candidate and rejected for its size. Adopt a register candidate as the scene target only if
-    // its D3D12 resource matches the exact VR scene extent and is a render target.
-    if (texture == nullptr && pdps_is_current_game() && g_framework->is_dx12() && is_ue_5_7_or_newer()) {
-        const auto pdps_vr = VR::get();
-
-        if (pdps_vr != nullptr) {
-            for (const auto& candidate : {
-                    std::pair{ctx.r8, "R8"},
-                    std::pair{ctx.rdx, "RDX"},
-                    std::pair{ctx.rcx, "RCX"},
-                    std::pair{ctx.r9, "R9"},
-                    std::pair{ctx.rax, "RAX"},
-                })
-            {
-                const auto recovered = recover_texture_from_ref(candidate.first, candidate.second);
-
-                if (recovered == nullptr || recovered == rtm->get_dedicated_ui_target()) {
-                    continue;
-                }
-
-                const auto native = (ID3D12Resource*)recovered->get_native_resource();
-
-                if (native == nullptr || IsBadReadPtr(native, sizeof(void*))) {
-                    continue;
-                }
-
-                const auto desc = native->GetDesc();
-                const uint64_t hmd_w = pdps_vr->get_hmd_width();
-                const uint64_t hmd_h = pdps_vr->get_hmd_height();
-
-                if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                    desc.Height == hmd_h &&
-                    (desc.Width == hmd_w * 2 || desc.Width == hmd_w) &&
-                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
-                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)
-                {
-                    texture = recovered;
-                    texture_source = candidate.second;
-                    SPDLOG_WARN("[PDPS][UE5.7][SceneTarget] Adopted scene render target {:x} [{}x{} fmt={}] from {}",
-                        (uintptr_t)recovered, desc.Width, desc.Height, (uint32_t)desc.Format, candidate.second);
-                    break;
-                }
-
-                SPDLOG_INFO_EVERY_N_SEC(2,
-                    "[PDPS][UE5.7][SceneTarget] Rejected {} candidate {:x} [{}x{}], expected VR scene [{}x{}]",
-                    candidate.second, (uintptr_t)recovered, desc.Width, desc.Height, hmd_w * 2, hmd_h);
-            }
-        }
-    }
-
     uintptr_t portable_scene_rhi{};
     if ((subnautica2_beta_dx12_runtime() || subnautica2_shipping) && rtm->subnautica2_beta_finalize_output) {
         const auto address = rtm->subnautica2_beta_finalize_output->address(ctx.rsp, ctx.rbp);
@@ -41952,6 +42047,67 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                             subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
                             reinterpret_cast<uintptr_t>(texture), desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));
                     }
+                }
+            }
+        }
+    }
+
+    // Generic UE5.7 D3D12 scene-target recovery (first needed for PDPS). It runs only after every
+    // per-game recovery above and only if the texture is still null, so a game that already gets
+    // a target is never affected. On such builds the finalize hook's output ref stays null while the
+    // register arguments still hold the real VR-sized scene texture, which was only ever offered as a
+    // UI candidate and rejected for its size. A candidate is adopted only if its D3D12 resource is a
+    // 2D render target (not depth) that exactly matches the VR scene extent.
+    {
+        const bool pdps_game = pdps_is_current_game();
+
+        if (texture == nullptr && g_framework->is_dx12() && is_ue_5_7_or_newer() &&
+            (pdps_game || (!is_known_profile_game() && scene_target_fallback_enabled())))
+        {
+            const char* const fallback_tag = pdps_game ? "[PDPS][UE5.7][SceneTarget]" : "[Generic][UE5.7][SceneTarget]";
+            const auto fallback_vr = VR::get();
+
+            if (fallback_vr != nullptr) {
+                for (const auto& candidate : {
+                        std::pair{ctx.r8, "R8"},
+                        std::pair{ctx.rdx, "RDX"},
+                        std::pair{ctx.rcx, "RCX"},
+                        std::pair{ctx.r9, "R9"},
+                        std::pair{ctx.rax, "RAX"},
+                    })
+                {
+                    const auto recovered = recover_texture_from_ref(candidate.first, candidate.second);
+
+                    if (recovered == nullptr || recovered == rtm->get_dedicated_ui_target()) {
+                        continue;
+                    }
+
+                    const auto native = (ID3D12Resource*)recovered->get_native_resource();
+
+                    if (native == nullptr || IsBadReadPtr(native, sizeof(void*))) {
+                        continue;
+                    }
+
+                    const auto desc = native->GetDesc();
+                    const uint64_t hmd_w = fallback_vr->get_hmd_width();
+                    const uint64_t hmd_h = fallback_vr->get_hmd_height();
+
+                    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        desc.Height == hmd_h &&
+                        (desc.Width == hmd_w * 2 || desc.Width == hmd_w) &&
+                        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)
+                    {
+                        texture = recovered;
+                        texture_source = candidate.second;
+                        SPDLOG_WARN("{} Adopted scene render target {:x} [{}x{} fmt={}] from {}",
+                            fallback_tag, (uintptr_t)recovered, desc.Width, desc.Height, (uint32_t)desc.Format, candidate.second);
+                        break;
+                    }
+
+                    SPDLOG_INFO_EVERY_N_SEC(2,
+                        "{} Rejected {} candidate {:x} [{}x{}], expected VR scene [{}x{}]",
+                        fallback_tag, candidate.second, (uintptr_t)recovered, desc.Width, desc.Height, hmd_w * 2, hmd_h);
                 }
             }
         }
