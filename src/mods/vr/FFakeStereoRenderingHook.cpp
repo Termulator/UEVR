@@ -6810,6 +6810,13 @@ bool supports_ue55_dedicated_ui_target_for_current_game() {
     // Halloween uses the same RegisterExternalTexture ABI, but its UE5.7
     // input structure is parsed separately before the legacy Slate path.
     if (halloween_ue574_dx12_runtime()) { return true; }
+    // [PDPS] UE5.7 D3D12 title whose HUD is drawn into the scene target (left eye only,
+    // enlarged and clipped). Allow the same RegisterExternalTexture routing used for
+    // Fipetopia/Halloween. The hook still validates the SlateOutputTexture name argument and
+    // callsite, and preserves the original routing if either fails.
+    if (pdps_is_current_game() && g_framework != nullptr && g_framework->is_dx12() && is_ue_5_7_or_newer()) {
+        return true;
+    }
     // These UE5.5/5.6 titles expose a valid Slate UI texture but route Slate to
     // the wrong target, leaving the HUD clipped in the upper-left/left-eye path.
     // Keep this allowlisted and DX12-only until more games validate it.
