@@ -2524,6 +2524,29 @@ bool fipetopia_is_current_game() {
     return result;
 }
 
+bool pdps_is_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+
+        if (!exe_path) {
+            return false;
+        }
+
+        auto lowered = *exe_path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+
+        return lowered.ends_with(L"\\pdps.exe") ||
+               lowered.ends_with(L"/pdps.exe") ||
+               lowered.ends_with(L"\\pdps-win64-shipping.exe") ||
+               lowered.ends_with(L"/pdps-win64-shipping.exe") ||
+               lowered == L"pdps.exe";
+    }();
+
+    return result;
+}
+
 bool bodycam_ue554_is_current_game() {
     static const bool result = []() {
         const auto executable = utility::get_executable();
@@ -41736,6 +41759,59 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
         } else {
             texture = nullptr;
             SPDLOG_INFO(" Texture is still null!");
+        }
+    }
+
+    // [PDPS] On this UE5.7 D3D12 build the finalize hook's output ref stays null, so the scene
+    // target was never set (black screen: no back buffer). The register arguments still hold the
+    // real VR-sized scene texture ([3808x1200] in the log), which was only ever offered as a UI
+    // candidate and rejected for its size. Adopt a register candidate as the scene target only if
+    // its D3D12 resource matches the exact VR scene extent and is a render target.
+    if (texture == nullptr && pdps_is_current_game() && g_framework->is_dx12() && is_ue_5_7_or_newer()) {
+        const auto pdps_vr = VR::get();
+
+        if (pdps_vr != nullptr) {
+            for (const auto& candidate : {
+                    std::pair{ctx.r8, "R8"},
+                    std::pair{ctx.rdx, "RDX"},
+                    std::pair{ctx.rcx, "RCX"},
+                    std::pair{ctx.r9, "R9"},
+                    std::pair{ctx.rax, "RAX"},
+                })
+            {
+                const auto recovered = recover_texture_from_ref(candidate.first, candidate.second);
+
+                if (recovered == nullptr || recovered == rtm->get_dedicated_ui_target()) {
+                    continue;
+                }
+
+                const auto native = (ID3D12Resource*)recovered->get_native_resource();
+
+                if (native == nullptr || IsBadReadPtr(native, sizeof(void*))) {
+                    continue;
+                }
+
+                const auto desc = native->GetDesc();
+                const uint64_t hmd_w = pdps_vr->get_hmd_width();
+                const uint64_t hmd_h = pdps_vr->get_hmd_height();
+
+                if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    desc.Height == hmd_h &&
+                    (desc.Width == hmd_w * 2 || desc.Width == hmd_w) &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)
+                {
+                    texture = recovered;
+                    texture_source = candidate.second;
+                    SPDLOG_WARN("[PDPS][UE5.7][SceneTarget] Adopted scene render target {:x} [{}x{} fmt={}] from {}",
+                        (uintptr_t)recovered, desc.Width, desc.Height, (uint32_t)desc.Format, candidate.second);
+                    break;
+                }
+
+                SPDLOG_INFO_EVERY_N_SEC(2,
+                    "[PDPS][UE5.7][SceneTarget] Rejected {} candidate {:x} [{}x{}], expected VR scene [{}x{}]",
+                    candidate.second, (uintptr_t)recovered, desc.Width, desc.Height, hmd_w * 2, hmd_h);
+            }
         }
     }
 
