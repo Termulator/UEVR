@@ -40037,6 +40037,43 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     };
     utility::ScopeGuard naruto_slate_scope_guard{restore_naruto_slate_scope};
 
+    // [PDPS] Diagnostic only: record what Slate is about to draw into so the HUD placement
+    // problem (HUD in the left eye, clipped) can be traced from the log. No behavior change.
+    if (pdps_is_current_game() && is_ue_5_7_or_newer()) {
+        const auto describe = [](FRHITexture2D* tex, uint64_t& w, uint64_t& h) {
+            w = 0;
+            h = 0;
+            try {
+                if (tex != nullptr && !IsBadReadPtr(tex, sizeof(void*))) {
+                    const auto native = (ID3D12Resource*)tex->get_native_resource();
+                    if (native != nullptr && !IsBadReadPtr(native, sizeof(void*))) {
+                        const auto d = native->GetDesc();
+                        w = d.Width;
+                        h = d.Height;
+                    }
+                }
+            } catch (...) {
+            }
+        };
+
+        uint64_t engine_w{}, engine_h{}, ui_w{}, ui_h{}, scene_w{}, scene_h{};
+        describe(engine_texture, engine_w, engine_h);
+        describe(ui_target, ui_w, ui_h);
+        describe(rtm->get_render_target(), scene_w, scene_h);
+
+        SPDLOG_INFO_EVERY_N_SEC(5,
+            "[PDPS][SlateUI] cell={:x} engine_tex={:x} [{}x{}] ui_target={:x} [{}x{}] scene_rt={:x} [{}x{}] engine_is_scene={} ui_is_scene={} dedicated={:x} slate_resource={:x} viewport_info={:x}",
+            (uintptr_t)slate_texture_cell,
+            (uintptr_t)engine_texture, engine_w, engine_h,
+            (uintptr_t)ui_target, ui_w, ui_h,
+            (uintptr_t)rtm->get_render_target(), scene_w, scene_h,
+            engine_texture == rtm->get_render_target(),
+            ui_target == rtm->get_render_target(),
+            (uintptr_t)rtm->get_dedicated_ui_target(),
+            (uintptr_t)slate_resource,
+            (uintptr_t)viewport_info);
+    }
+
     beta_slate_redirected = beta_slate;
     *slate_texture_cell = ui_target;
 
