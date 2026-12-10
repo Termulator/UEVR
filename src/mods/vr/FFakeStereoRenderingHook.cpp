@@ -6958,6 +6958,39 @@ bool scene_target_fallback_enabled() {
     return !profile_overrides().scene_target_fallback_off;
 }
 
+// True when the stock UGameViewportClient::Draw hook is installed but has never been reached for
+// a grace period (games with their own viewport client class). The per-frame HMD pose update and
+// the stereo enable latch both live inside that hook, so without a fallback tracking never updates
+// and stereo stays disabled. Shared by IsStereoEnabled and CalculateStereoViewOffset so they agree.
+bool evaluate_draw_hook_unreachable(bool hook_installed, bool draw_observed, bool observation_required) {
+    if (!hook_installed || draw_observed || observation_required) {
+        return false;
+    }
+
+    const auto& overrides = profile_overrides();
+
+    if (overrides.stereo_draw_fallback_off) {
+        return false;
+    }
+
+    static std::atomic<int64_t> wait_start_ms{0};
+    const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t expected_start = 0;
+    wait_start_ms.compare_exchange_strong(expected_start, now_ms);
+    const auto waited_ms = now_ms - wait_start_ms.load();
+
+    if (overrides.stereo_draw_fallback_force || waited_ms > 8000) {
+        SPDLOG_WARN_ONCE(
+            "[StereoFallback] UGameViewportClient::Draw hook is installed but was never observed ({} ms); "
+            "using the HMD-state fallback so the engine can reallocate the viewport for VR and poses keep updating",
+            waited_ms);
+        return true;
+    }
+
+    return false;
+}
+
 bool supports_ue55_dedicated_ui_target_for_current_game() {
     const auto& overrides = profile_overrides();
 
@@ -31875,28 +31908,8 @@ bool FFakeStereoRenderingHook::is_stereo_enabled(FFakeStereoRendering* stereo) {
     // never reallocated to VR size (black screen). If the hook has been installed but was never
     // observed after a grace period, fall back to the HMD-state path below. Games that observe
     // Draw normally are unaffected because the grace timer never expires for them.
-    bool draw_hook_unreachable = false;
-
-    if (hook->m_has_game_viewport_client_draw_hook && !game_viewport_draw_observed && !draw_observation_required) {
-        const auto& stereo_overrides = profile_overrides();
-
-        if (!stereo_overrides.stereo_draw_fallback_off) {
-            static std::atomic<int64_t> draw_wait_start_ms{0};
-            const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            int64_t expected_start = 0;
-            draw_wait_start_ms.compare_exchange_strong(expected_start, now_ms);
-            const auto waited_ms = now_ms - draw_wait_start_ms.load();
-
-            if (stereo_overrides.stereo_draw_fallback_force || waited_ms > 8000) {
-                draw_hook_unreachable = true;
-                SPDLOG_WARN_ONCE(
-                    "[StereoFallback] UGameViewportClient::Draw hook is installed but was never observed ({} ms); "
-                    "using the HMD-state fallback so the engine can reallocate the viewport for VR",
-                    waited_ms);
-            }
-        }
-    }
+    const bool draw_hook_unreachable = evaluate_draw_hook_unreachable(
+        hook->m_has_game_viewport_client_draw_hook, game_viewport_draw_observed, draw_observation_required);
 
     const bool has_usable_game_viewport_draw =
         hook->m_has_game_viewport_client_draw_hook &&
@@ -32183,6 +32196,21 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
                 SPDLOG_INFO_ONCE(
                     "[Everspace2][OpenXR][render-pose] Publishing HMD poses from CalculateStereoViewOffset");
             }
+        } else if (g_hook->m_has_view_extension_hook &&
+                   evaluate_draw_hook_unreachable(
+                       g_hook->m_has_game_viewport_client_draw_hook,
+                       g_hook->m_game_viewport_client_draw_observed.load(std::memory_order_acquire),
+                       uses_reviewed_modern_stereo_contract() || bodycam_ue554_is_current_game()) &&
+                   runtime != nullptr && runtime->ready())
+        {
+            // The normal per-frame pose update runs inside UGameViewportClient::Draw, which this game
+            // never reaches. Publish the HMD pose here, right before the first eye consumes it, the same
+            // way the Draw hook would (and the way Everspace 2's profile does).
+            const auto observed_engine_frame = runtime->internal_frame_count;
+            g_frame_count = observed_engine_frame;
+            g_hook->observe_native_frame_engine(observed_engine_frame);
+            vr->update_hmd_state(true, runtime->internal_frame_count + 1);
+            SPDLOG_INFO_ONCE("[PoseFallback] Publishing HMD poses from CalculateStereoViewOffset because UGameViewportClient::Draw is never reached");
         } else if (!g_hook->m_has_view_extension_hook &&
                    (!g_hook->m_has_game_viewport_client_draw_hook ||
                     (uses_reviewed_modern_stereo_contract() &&
