@@ -40513,8 +40513,10 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
                             }
                             SPDLOG_INFO("[RTDiag] v3 gate +0x{:02x}: {}", line, hex);
                         }
-                        const bool gate_result = ((bool(*)(void*))gate_fn)((void*)fsv);
-                        SPDLOG_INFO("[RTDiag] v3 gate slot +0x1b8 returned {}", gate_result);
+                        // Do not invoke this engine virtual from the diagnostic path.
+                        // Its signature/dispatch contract has not been verified for this game;
+                        // calling it manually can dereference invalid state during viewport setup.
+                        SPDLOG_INFO("[RTDiag] v3 gate call skipped (inspection only)");
                     }
                 }
             }
