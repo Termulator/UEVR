@@ -40367,6 +40367,36 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
             use_separate_rt, (uintptr_t)&vp, (uintptr_t)vp_widget,
             m_viewport_force_separate_rt_offset ? (int64_t)*m_viewport_force_separate_rt_offset : -1);
 
+        // One-time dump of the FSceneViewport virtuals that run after NeedReAllocate returns true
+        // (slot +0x1c8 is the virtual called right after it in the engine code, +0x1d8 is the
+        // InitDynamicRHI slot two entries later). The bytes let the code be read from the log.
+        static std::atomic<bool> rtdiag_vtable_dumped{false};
+        if (!rtdiag_vtable_dumped.exchange(true)) {
+            const auto fsv = (uintptr_t)&vp - 8;
+            if (!IsBadReadPtr((void*)fsv, sizeof(void*))) {
+                const auto vtable = *(uintptr_t*)fsv;
+                const auto exe = (uintptr_t)utility::get_executable();
+                if (vtable != 0 && !IsBadReadPtr((void*)(vtable + 0x1e0), sizeof(void*))) {
+                    SPDLOG_INFO("[RTDiag] FSceneViewport={:x} vtable={:x} (rva {:x})", fsv, vtable, vtable - exe);
+                    for (const size_t slot_off : {size_t{0x1c8}, size_t{0x1d8}}) {
+                        const auto fn = *(uintptr_t*)(vtable + slot_off);
+                        SPDLOG_INFO("[RTDiag] vtable slot +0x{:x} -> {:x} (rva {:x})", slot_off, fn, fn - exe);
+                        if (fn == 0 || IsBadReadPtr((void*)fn, 0x240)) {
+                            continue;
+                        }
+                        for (size_t line = 0; line < 0x240; line += 0x30) {
+                            std::string hex{};
+                            hex.reserve(0x30 * 3);
+                            for (size_t i = 0; i < 0x30; ++i) {
+                                hex += fmt::format("{:02x} ", ((const uint8_t*)fn)[line + i]);
+                            }
+                            SPDLOG_INFO("[RTDiag] slot+0x{:x} +0x{:03x}: {}", slot_off, line, hex);
+                        }
+                    }
+                }
+            }
+        }
+
         if (m_viewport_force_separate_rt_offset) {
             // Dump a window of bytes around the discovered offset for both possible bases
             // (FViewport and the FSceneViewport that contains it at -0x8) to check the flag layout.
