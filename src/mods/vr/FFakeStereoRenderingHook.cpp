@@ -6855,6 +6855,8 @@ struct ProfileOverrides {
     std::optional<bool> viewport_adoption{};
     bool scene_target_fallback_off{false};
     bool rt_diagnostics{false};
+    bool stereo_draw_fallback_off{false};
+    bool stereo_draw_fallback_force{false};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -6912,6 +6914,10 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "stereo_draw_fallback") {
+                    // auto (default) | off | force
+                    overrides.stereo_draw_fallback_off = (value == "off" || value == "false" || value == "0" || value == "no");
+                    overrides.stereo_draw_fallback_force = (value == "force" || value == "on" || value == "true" || value == "1" || value == "yes");
                 } else if (key == "rt_diagnostics") {
                     overrides.rt_diagnostics = parse_bool(value) == std::optional<bool>{true};
                 } else if (key == "scene_target_fallback") {
@@ -6921,8 +6927,9 @@ const ProfileOverrides& profile_overrides() {
                 }
             }
 
-            SPDLOG_INFO("[ProfileOverrides] Loaded {}: rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
                 path.string(),
+                overrides.stereo_draw_fallback_force ? "force" : (overrides.stereo_draw_fallback_off ? "off" : "auto"),
                 overrides.rt_diagnostics ? "true" : "false",
                 overrides.slate_output_redirect ? (*overrides.slate_output_redirect ? "true" : "false") : "unset",
                 overrides.viewport_adoption ? (*overrides.viewport_adoption ? "true" : "false") : "unset",
@@ -31862,9 +31869,39 @@ bool FFakeStereoRenderingHook::is_stereo_enabled(FFakeStereoRendering* stereo) {
     // so InitRHI cannot retrieve our render-target manager.
     const bool draw_observation_required =
         uses_reviewed_modern_stereo_contract() || bodycam_ue554_is_current_game();
+    // Generic safety net: some games derive their own viewport client and never reach the stock
+    // UGameViewportClient::Draw that we hook (the Bodycam case above). Stereo then stays disabled
+    // forever, the engine's stereo helper returns no render target manager, and the viewport is
+    // never reallocated to VR size (black screen). If the hook has been installed but was never
+    // observed after a grace period, fall back to the HMD-state path below. Games that observe
+    // Draw normally are unaffected because the grace timer never expires for them.
+    bool draw_hook_unreachable = false;
+
+    if (hook->m_has_game_viewport_client_draw_hook && !game_viewport_draw_observed && !draw_observation_required) {
+        const auto& stereo_overrides = profile_overrides();
+
+        if (!stereo_overrides.stereo_draw_fallback_off) {
+            static std::atomic<int64_t> draw_wait_start_ms{0};
+            const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t expected_start = 0;
+            draw_wait_start_ms.compare_exchange_strong(expected_start, now_ms);
+            const auto waited_ms = now_ms - draw_wait_start_ms.load();
+
+            if (stereo_overrides.stereo_draw_fallback_force || waited_ms > 8000) {
+                draw_hook_unreachable = true;
+                SPDLOG_WARN_ONCE(
+                    "[StereoFallback] UGameViewportClient::Draw hook is installed but was never observed ({} ms); "
+                    "using the HMD-state fallback so the engine can reallocate the viewport for VR",
+                    waited_ms);
+            }
+        }
+    }
+
     const bool has_usable_game_viewport_draw =
         hook->m_has_game_viewport_client_draw_hook &&
-        (!draw_observation_required || game_viewport_draw_observed);
+        (!draw_observation_required || game_viewport_draw_observed) &&
+        !draw_hook_unreachable;
 
     if (bodycam_ue554_is_current_game() &&
         hook->m_has_game_viewport_client_draw_hook &&
