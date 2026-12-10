@@ -6854,6 +6854,7 @@ struct ProfileOverrides {
     std::optional<bool> slate_output_redirect{};
     std::optional<bool> viewport_adoption{};
     bool scene_target_fallback_off{false};
+    bool rt_diagnostics{false};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -6911,6 +6912,8 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "rt_diagnostics") {
+                    overrides.rt_diagnostics = parse_bool(value) == std::optional<bool>{true};
                 } else if (key == "scene_target_fallback") {
                     overrides.scene_target_fallback_off = parse_bool(value) == std::optional<bool>{false};
                 } else {
@@ -6918,8 +6921,9 @@ const ProfileOverrides& profile_overrides() {
                 }
             }
 
-            SPDLOG_INFO("[ProfileOverrides] Loaded {}: slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
                 path.string(),
+                overrides.rt_diagnostics ? "true" : "false",
                 overrides.slate_output_redirect ? (*overrides.slate_output_redirect ? "true" : "false") : "unset",
                 overrides.viewport_adoption ? (*overrides.viewport_adoption ? "true" : "false") : "unset",
                 overrides.scene_target_fallback_off ? "off" : "auto");
@@ -40358,6 +40362,28 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
         return;
     }
 
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[RTDiag] update_viewport: use_separate_rt={} fviewport={:x} widget={:x} force_offset={}",
+            use_separate_rt, (uintptr_t)&vp, (uintptr_t)vp_widget,
+            m_viewport_force_separate_rt_offset ? (int64_t)*m_viewport_force_separate_rt_offset : -1);
+
+        if (m_viewport_force_separate_rt_offset) {
+            // Dump a window of bytes around the discovered offset for both possible bases
+            // (FViewport and the FSceneViewport that contains it at -0x8) to check the flag layout.
+            for (const intptr_t base_adjust : {intptr_t{0}, intptr_t{-8}}) {
+                const auto base = (uintptr_t)&vp + base_adjust;
+                const auto start = base + *m_viewport_force_separate_rt_offset - 4;
+
+                if (!IsBadReadPtr((void*)start, 8)) {
+                    const auto* b = (const uint8_t*)start;
+                    SPDLOG_INFO_EVERY_N_SEC(5,
+                        "[RTDiag] flags around offset 0x{:x} (base{:+}): [-4..+3] {:02x} {:02x} {:02x} {:02x} | {:02x} {:02x} {:02x} {:02x}",
+                        *m_viewport_force_separate_rt_offset, base_adjust, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+                }
+            }
+        }
+    }
+
     shf_force_scene_viewport_separate_rt(vp, "RenderTargetManager::UpdateViewport");
 
     //SPDLOG_INFO("Widget: {:x}", (uintptr_t)ViewportWidget);
@@ -40618,6 +40644,11 @@ VRRenderTargetManager_Base::retire_everspace2_scene_target_snapshot(const char* 
 void VRRenderTargetManager_Base::calculate_render_target_size(const sdk::FViewport& viewport, uint32_t& x, uint32_t& y) {
     SPDLOG_INFO_ONCE("VRRenderTargetManager_Base::calculate_render_target_size called!");
 
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[RTDiag] calculate_render_target_size: viewport={:x} in={}x{}",
+            (uintptr_t)&viewport, x, y);
+    }
+
 #ifdef FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
     SPDLOG_INFO("calculate render target size called!");
 #endif
@@ -40650,6 +40681,15 @@ void VRRenderTargetManager_Base::calculate_render_target_size(const sdk::FViewpo
 
 bool VRRenderTargetManager_Base::need_reallocate_view_target(const sdk::FViewport& Viewport) {
     SPDLOG_INFO_ONCE("VRRenderTargetManager_Base::need_reallocate_view_target called!");
+
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5,
+            "[RTDiag] need_reallocate_view_target: viewport={:x} last={}x{} hmd={}x{} should_recreate={} force_offset={}",
+            (uintptr_t)&Viewport, this->last_width, this->last_height,
+            VR::get()->get_hmd_width(), VR::get()->get_hmd_height(),
+            g_hook->should_recreate_textures(),
+            m_viewport_force_separate_rt_offset ? (int64_t)*m_viewport_force_separate_rt_offset : -1);
+    }
 
     if (!g_framework->is_game_data_intialized()) {
         return false;
