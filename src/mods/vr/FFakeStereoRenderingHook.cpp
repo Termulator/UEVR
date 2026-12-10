@@ -40372,25 +40372,27 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
         // InitDynamicRHI slot two entries later). The bytes let the code be read from the log.
         static std::atomic<bool> rtdiag_vtable_dumped{false};
         if (!rtdiag_vtable_dumped.exchange(true)) {
-            const auto fsv = (uintptr_t)&vp - 8;
+            // The engine passes the very object whose vtable holds UpdateViewportRHI (+0x1c8) as the
+            // viewport argument, so the vtable is read from &vp itself.
+            const auto fsv = (uintptr_t)&vp;
             if (!IsBadReadPtr((void*)fsv, sizeof(void*))) {
                 const auto vtable = *(uintptr_t*)fsv;
                 const auto exe = (uintptr_t)utility::get_executable();
                 if (vtable != 0 && !IsBadReadPtr((void*)(vtable + 0x1e0), sizeof(void*))) {
-                    SPDLOG_INFO("[RTDiag] FSceneViewport={:x} vtable={:x} (rva {:x})", fsv, vtable, vtable - exe);
+                    SPDLOG_INFO("[RTDiag] FViewport={:x} vtable={:x} (rva {:x}) [v2]", fsv, vtable, vtable - exe);
                     for (const size_t slot_off : {size_t{0x1c8}, size_t{0x1d8}}) {
                         const auto fn = *(uintptr_t*)(vtable + slot_off);
-                        SPDLOG_INFO("[RTDiag] vtable slot +0x{:x} -> {:x} (rva {:x})", slot_off, fn, fn - exe);
-                        if (fn == 0 || IsBadReadPtr((void*)fn, 0x240)) {
+                        SPDLOG_INFO("[RTDiag] v2 vtable slot +0x{:x} -> {:x} (rva {:x})", slot_off, fn, fn - exe);
+                        if (fn == 0 || IsBadReadPtr((void*)fn, 0x500)) {
                             continue;
                         }
-                        for (size_t line = 0; line < 0x240; line += 0x30) {
+                        for (size_t line = 0; line < 0x500; line += 0x30) {
                             std::string hex{};
                             hex.reserve(0x30 * 3);
                             for (size_t i = 0; i < 0x30; ++i) {
                                 hex += fmt::format("{:02x} ", ((const uint8_t*)fn)[line + i]);
                             }
-                            SPDLOG_INFO("[RTDiag] slot+0x{:x} +0x{:03x}: {}", slot_off, line, hex);
+                            SPDLOG_INFO("[RTDiag] v2 slot+0x{:x} +0x{:03x}: {}", slot_off, line, hex);
                         }
                     }
                 }
