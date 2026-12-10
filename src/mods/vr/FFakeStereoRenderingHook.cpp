@@ -6338,6 +6338,9 @@ bool from_another_world_try_get_native_resource(
     return true;
 }
 
+bool ue55_dx12_try_get_native_resource_direct(FRHITexture2D* texture, const char* source, ID3D12Resource** out_native, D3D12_RESOURCE_DESC* out_desc, bool read_only_probe);
+bool generic_viewport_fallback_active();
+
 bool ue56_dx12_try_get_native_resource(FRHITexture2D* texture, const char* source, ID3D12Resource** out_native = nullptr, D3D12_RESOURCE_DESC* out_desc = nullptr) {
     if (goweday_ue561_dx12_runtime()) {
         return goweday_try_get_native_resource(texture, out_native, out_desc);
@@ -6352,6 +6355,17 @@ bool ue56_dx12_try_get_native_resource(FRHITexture2D* texture, const char* sourc
 
     if (!is_ue_5_6_dx12_backend()) {
         return true;
+    }
+
+    // Generic fallback for UE5.6 games without a profile whose normal texture hooks never produced a
+    // scene target: resolve the viewport candidate with the read-only getter interpretation (never
+    // calls into the game). Only viewport candidates, only after the grace period / explicit opt-in.
+    if (source != nullptr &&
+        (std::string_view{source} == "UGameViewportClient::Draw viewport" ||
+         std::string_view{source} == "FSceneViewFamily::RenderTarget") &&
+        generic_viewport_fallback_active())
+    {
+        return ue55_dx12_try_get_native_resource_direct(texture, source, out_native, out_desc, true);
     }
 
     if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
@@ -6985,6 +6999,41 @@ bool evaluate_draw_hook_unreachable(bool hook_installed, bool draw_observed, boo
             "[StereoFallback] UGameViewportClient::Draw hook is installed but was never observed ({} ms); "
             "using the HMD-state fallback so the engine can reallocate the viewport for VR and poses keep updating",
             waited_ms);
+        return true;
+    }
+
+    return false;
+}
+
+// Generic last-resort scene target adoption for UE5.5/5.6 D3D12 games that have no profile and whose
+// normal texture hooks never produced a scene target. Active after a grace period, or immediately when
+// the override file says viewport_adoption=true; never when it says false. Adoption itself is still gated
+// by the exact VR-extent check, so only the engine-allocated VR-sized viewport target can be adopted.
+bool generic_viewport_fallback_active() {
+    if (g_framework == nullptr || !g_framework->is_dx12() ||
+        !(is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend()) || is_known_profile_game()) {
+        return false;
+    }
+
+    const auto& overrides = profile_overrides();
+
+    if (overrides.viewport_adoption.has_value()) {
+        return *overrides.viewport_adoption;
+    }
+
+    if (!scene_target_fallback_enabled()) {
+        return false;
+    }
+
+    static std::atomic<int64_t> wait_start_ms{0};
+    const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t expected_start = 0;
+    wait_start_ms.compare_exchange_strong(expected_start, now_ms);
+
+    if (now_ms - wait_start_ms.load() > 8000) {
+        SPDLOG_WARN_ONCE("[GenericViewportFallback] No scene target from the normal hooks after 8 s; "
+            "trying exact-size viewport render target adoption");
         return true;
     }
 
@@ -21225,7 +21274,8 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         g_framework != nullptr && g_framework->is_dx12() &&
         (is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend());
     const bool fipetopia_ue55_dx12_viewport_adoption =
-        (fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) || override_viewport_adoption;
+        (fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) || override_viewport_adoption ||
+        generic_viewport_fallback_active();
     const bool stalker2_ue55_dx12_viewport_observation =
         stalker2_uses_ue55_draw_windows_array_layout() && g_framework->is_dx12();
     bool allow_scene_viewport_rt_adoption =
