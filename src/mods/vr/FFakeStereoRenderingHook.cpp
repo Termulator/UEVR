@@ -23566,6 +23566,28 @@ struct SceneViewExtensionAnalyzer {
                 SPDLOG_INFO("[Stage 2] SceneViewExtension Index {} called for the first time!", N);
             }
 
+            // Diagnostic (profile_overrides.txt: rt_diagnostics=true): while the frame count discovery is
+            // still unresolved, report its progress every 3 s so a run where it never completes can be
+            // explained from the log (call counts and how often each candidate's counter advanced by 1).
+            if (profile_overrides().rt_diagnostics && !has_found_begin_render_viewfamily) {
+                static std::atomic<int64_t> stage2_diag_last_ms{0};
+                const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                auto last_ms = stage2_diag_last_ms.load();
+
+                if (now_ms - last_ms > 3000 && stage2_diag_last_ms.compare_exchange_strong(last_ms, now_ms)) {
+                    SPDLOG_INFO("[Stage2Diag] unresolved: total_calls={} analyzed_functions={}", total_call_count, functions.size());
+
+                    for (const auto& [diag_index, diag_func] : functions) {
+                        SPDLOG_INFO("[Stage2Diag] idx={} calls={} a2_ok={} a3_ok={} off_a2=0x{:x} off_a3=0x{:x} fc_a2={} fc_a3={}",
+                            diag_index, diag_func.call_count,
+                            diag_func.times_frame_count_correct_a2, diag_func.times_frame_count_correct_a3,
+                            diag_func.frame_count_offset_a2, diag_func.frame_count_offset_a3,
+                            diag_func.frame_count_a2, diag_func.frame_count_a3);
+                    }
+                }
+            }
+
             const auto& last_view_family_data_a2 = func.a2_data;
             const auto view_family_a2 = (uintptr_t)a2;
 
@@ -40513,10 +40535,8 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
                             }
                             SPDLOG_INFO("[RTDiag] v3 gate +0x{:02x}: {}", line, hex);
                         }
-                        // Do not invoke this engine virtual from the diagnostic path.
-                        // Its signature/dispatch contract has not been verified for this game;
-                        // calling it manually can dereference invalid state during viewport setup.
-                        SPDLOG_INFO("[RTDiag] v3 gate call skipped (inspection only)");
+                        const bool gate_result = ((bool(*)(void*))gate_fn)((void*)fsv);
+                        SPDLOG_INFO("[RTDiag] v3 gate slot +0x1b8 returned {}", gate_result);
                     }
                 }
             }
