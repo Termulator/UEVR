@@ -6884,6 +6884,7 @@ struct ProfileOverrides {
     bool rt_diagnostics{false};
     bool stereo_draw_fallback_off{false};
     bool stereo_draw_fallback_force{false};
+    bool pre_texture_ui_replay_off{false};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -6941,6 +6942,9 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "pre_texture_ui_replay") {
+                    // auto (default) | off : the duplicate texture-create call used to make the dedicated UI texture
+                    overrides.pre_texture_ui_replay_off = (value == "off" || value == "false" || value == "0" || value == "no");
                 } else if (key == "stereo_draw_fallback") {
                     // auto (default) | off | force
                     overrides.stereo_draw_fallback_off = (value == "off" || value == "false" || value == "0" || value == "no");
@@ -6954,8 +6958,9 @@ const ProfileOverrides& profile_overrides() {
                 }
             }
 
-            SPDLOG_INFO("[ProfileOverrides] Loaded {}: stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: pre_texture_ui_replay={} stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
                 path.string(),
+                overrides.pre_texture_ui_replay_off ? "off" : "auto",
                 overrides.stereo_draw_fallback_force ? "force" : (overrides.stereo_draw_fallback_off ? "off" : "auto"),
                 overrides.rt_diagnostics ? "true" : "false",
                 overrides.slate_output_redirect ? (*overrides.slate_output_redirect ? "true" : "false") : "unset",
@@ -7022,6 +7027,38 @@ bool evaluate_draw_hook_unreachable(bool hook_installed, bool draw_observed, boo
 // normal texture hooks never produced a scene target. Active after a grace period, or immediately when
 // the override file says viewport_adoption=true; never when it says false. Adoption itself is still gated
 // by the exact VR-extent check, so only the engine-allocated VR-sized viewport target can be adopted.
+// The "duplicate the engine's texture-create call" work in PreTextureHook (it builds the dedicated UI
+// texture) is only safe when our guess of the callee signature is right. A wrong guess faults inside the
+// D3D runtime, which handles its own exceptions and fails fast, so SEH cannot catch it. Two protections:
+//   - profile_overrides.txt: pre_texture_ui_replay=off skips it for a game.
+//   - a crash marker file: written before the call and removed right after it returns. If the process
+//     dies in between, the next run sees the marker and skips the duplicate instead of crashing again.
+template <typename F>
+bool pre_texture_replay_call(const char* form, F&& fn) {
+    if (profile_overrides().pre_texture_ui_replay_off) {
+        SPDLOG_WARN_ONCE("[PreTextureHook] pre_texture_ui_replay=off: not duplicating the engine texture create ({})", form);
+        return false;
+    }
+
+    std::error_code ec;
+    const auto marker_path = Framework::get_persistent_dir("pre_texture_replay_crashed.marker");
+
+    if (std::filesystem::exists(marker_path, ec)) {
+        SPDLOG_WARN_ONCE("[PreTextureHook] A previous run died while duplicating the engine texture create ({}); "
+            "skipping it. Delete {} to try again.", form, marker_path.string());
+        return false;
+    }
+
+    {
+        std::ofstream marker(marker_path);
+        marker << "The game died while UEVR was duplicating the engine's texture create call (" << form << ").\n";
+    }
+
+    const bool ok = uevr_call_with_seh_guard(std::forward<F>(fn));
+    std::filesystem::remove(marker_path, ec);
+    return ok;
+}
+
 bool generic_viewport_fallback_active() {
     if (g_framework == nullptr || !g_framework->is_dx12() ||
         !(is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend()) || is_known_profile_game()) {
@@ -41898,8 +41935,8 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     }
                 }
 
-                if (!uevr_call_with_seh_guard([&]() { func(&out, ctx.rdx, ctx.r8, ctx.r9); })) {
-                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (UE5 desc form) faulted; skipping the dedicated UI texture");
+                if (!pre_texture_replay_call("UE5 desc form", [&]() { func(&out, ctx.rdx, ctx.r8, ctx.r9); })) {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (UE5 desc form) was skipped or faulted; no dedicated UI texture");
                     out.texture = nullptr;
                 }
 
@@ -41933,7 +41970,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                if (!uevr_call_with_seh_guard([&]() {
+                if (!pre_texture_replay_call("weird E8 form", [&]() {
                         func(&out, (uint32_t)size.x, (uint32_t)size.y, 2,
                             stack_args[0], stack_args[1],
                             stack_args[2], stack_args[3],
@@ -41941,8 +41978,8 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                             stack_args[7], stack_args[8], stack_args[9]);
                     }))
                 {
-                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (weird E8 form) faulted; "
-                        "skipping the dedicated UI texture, the engine's own allocation still runs");
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (weird E8 form) was skipped or faulted; "
+                        "no dedicated UI texture, the engine's own allocation still runs");
                     out.texture = nullptr;
                 }
             }
@@ -41993,7 +42030,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                if (!uevr_call_with_seh_guard([&]() {
+                if (!pre_texture_replay_call("hardcoded E8 form", [&]() {
                         func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
                             stack_args[0], stack_args[1],
                             stack_args[2], stack_args[3],
@@ -42002,7 +42039,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                             stack_args[7], stack_args[8]);
                     }))
                 {
-                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (hardcoded E8 form) faulted; skipping the dedicated UI texture");
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (hardcoded E8 form) was skipped or faulted; no dedicated UI texture");
                     out.texture = nullptr;
                 }
             } else {
@@ -42032,7 +42069,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                 cloned_stack[*texture_argument_index] = (uintptr_t)&out;
                 cloned_stack[*shader_argument_index] = (uintptr_t)&shader_out;
 
-                if (!uevr_call_with_seh_guard([&]() {
+                if (!pre_texture_replay_call("dynamic E8 form", [&]() {
                         func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
                             cloned_stack[0], cloned_stack[1],
                             cloned_stack[2], cloned_stack[3],
@@ -42041,7 +42078,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                             cloned_stack[7], cloned_stack[8]);
                     }))
                 {
-                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (dynamic E8 form) faulted; skipping the dedicated UI texture");
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (dynamic E8 form) was skipped or faulted; no dedicated UI texture");
                     out.texture = nullptr;
                 }
 
