@@ -242,6 +242,19 @@ bool swgr_retain_native_guarded(ID3D12Resource* resource, ID3D12Resource** out) 
     __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return false; }
 }
 
+// Runs a callable under SEH. Used for the extra "duplicate the engine's texture-create call" work in
+// PreTextureHook: if that duplicate call faults inside the engine or the D3D runtime (a signature we guessed
+// wrong for this game), the process must not die. The engine's own original call still runs afterwards.
+template <typename F>
+bool uevr_call_with_seh_guard(F&& fn) {
+    __try {
+        fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 struct SwgrNativeTexture {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_DESC desc{};
@@ -40535,8 +40548,10 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
                             }
                             SPDLOG_INFO("[RTDiag] v3 gate +0x{:02x}: {}", line, hex);
                         }
-                        const bool gate_result = ((bool(*)(void*))gate_fn)((void*)fsv);
-                        SPDLOG_INFO("[RTDiag] v3 gate slot +0x1b8 returned {}", gate_result);
+                        // Do not invoke this engine virtual from the diagnostic path.
+                        // Its signature/dispatch contract has not been verified for this game;
+                        // calling it manually can dereference invalid state during viewport setup.
+                        SPDLOG_INFO("[RTDiag] v3 gate call skipped (inspection only)");
                     }
                 }
             }
@@ -41883,7 +41898,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     }
                 }
 
-                func(&out, ctx.rdx, ctx.r8, ctx.r9);
+                if (!uevr_call_with_seh_guard([&]() { func(&out, ctx.rdx, ctx.r8, ctx.r9); })) {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (UE5 desc form) faulted; skipping the dedicated UI texture");
+                    out.texture = nullptr;
+                }
 
                 if (width_offset && height_offset) {
                     auto& x = *(int32_t*)(ctx.rdx + *width_offset);
@@ -41915,11 +41933,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                func(&out, (uint32_t)size.x, (uint32_t)size.y, 2,
-                    stack_args[0], stack_args[1], 
-                    stack_args[2], stack_args[3],
-                    stack_args[4],
-                    stack_args[7], stack_args[8], stack_args[9]);
+                if (!uevr_call_with_seh_guard([&]() {
+                        func(&out, (uint32_t)size.x, (uint32_t)size.y, 2,
+                            stack_args[0], stack_args[1],
+                            stack_args[2], stack_args[3],
+                            stack_args[4],
+                            stack_args[7], stack_args[8], stack_args[9]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (weird E8 form) faulted; "
+                        "skipping the dedicated UI texture, the engine's own allocation still runs");
+                    out.texture = nullptr;
+                }
             }
         } else {
             ctx.r8 = 2; // PF_B8G8R8A8
@@ -41968,12 +41993,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
-                    stack_args[0], stack_args[1], 
-                    stack_args[2], stack_args[3],
-                    stack_args[4],
-                    &out, &shader_out,
-                    stack_args[7], stack_args[8]);
+                if (!uevr_call_with_seh_guard([&]() {
+                        func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
+                            stack_args[0], stack_args[1],
+                            stack_args[2], stack_args[3],
+                            stack_args[4],
+                            &out, &shader_out,
+                            stack_args[7], stack_args[8]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (hardcoded E8 form) faulted; skipping the dedicated UI texture");
+                    out.texture = nullptr;
+                }
             } else {
                 // dynamically generate the function call
                 SPDLOG_INFO("Calling E8 version of texture create with dynamically generated function signature");
@@ -42001,12 +42032,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                 cloned_stack[*texture_argument_index] = (uintptr_t)&out;
                 cloned_stack[*shader_argument_index] = (uintptr_t)&shader_out;
 
-                func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
-                    cloned_stack[0], cloned_stack[1], 
-                    cloned_stack[2], cloned_stack[3],
-                    cloned_stack[4],
-                    cloned_stack[5], cloned_stack[6],
-                    cloned_stack[7], cloned_stack[8]);
+                if (!uevr_call_with_seh_guard([&]() {
+                        func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
+                            cloned_stack[0], cloned_stack[1],
+                            cloned_stack[2], cloned_stack[3],
+                            cloned_stack[4],
+                            cloned_stack[5], cloned_stack[6],
+                            cloned_stack[7], cloned_stack[8]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (dynamic E8 form) faulted; skipping the dedicated UI texture");
+                    out.texture = nullptr;
+                }
 
                 if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
                     SPDLOG_INFO("Had to set texture hook ref in pre texture hook!");
