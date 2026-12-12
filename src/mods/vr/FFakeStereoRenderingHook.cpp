@@ -7033,6 +7033,25 @@ bool evaluate_draw_hook_unreachable(bool hook_installed, bool draw_observed, boo
 //   - profile_overrides.txt: pre_texture_ui_replay=off skips it for a game.
 //   - a crash marker file: written before the call and removed right after it returns. If the process
 //     dies in between, the next run sees the marker and skips the duplicate instead of crashing again.
+// rt_diagnostics only: the hidden return slot (original RCX) of the "weird form" E8 texture-create call, so the
+// post-texture hook can show what the engine actually wrote there.
+std::atomic<uintptr_t> g_diag_weird_e8_slot{0};
+
+void rtdiag_hex_dump(const char* label, uintptr_t address, size_t length) {
+    if (address == 0 || IsBadReadPtr((void*)address, length)) {
+        SPDLOG_INFO("[RTDiag] {} {:x}: <unreadable>", label, address);
+        return;
+    }
+
+    for (size_t line = 0; line < length; line += 0x20) {
+        std::string hex{};
+        for (size_t i = 0; i < 0x20 && line + i < length; ++i) {
+            hex += fmt::format("{:02x} ", ((const uint8_t*)address)[line + i]);
+        }
+        SPDLOG_INFO("[RTDiag] {} +0x{:03x}: {}", label, line, hex);
+    }
+}
+
 template <typename F>
 bool pre_texture_replay_call(const char* form, F&& fn) {
     if (profile_overrides().pre_texture_ui_replay_off) {
@@ -41894,6 +41913,22 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         if (ctx.rcx != 0 && std::abs((int64_t)ctx.rcx - (int64_t)ctx.rsp) <= 0x300) {
             SPDLOG_INFO("Weird form of E8 call detected...");
 
+            if (profile_overrides().rt_diagnostics) {
+                const auto exe = (uintptr_t)utility::get_executable();
+                g_diag_weird_e8_slot.store(ctx.rcx);
+                SPDLOG_INFO("[RTDiag] weird E8 callee={:x} (rva {:x}) rcx={:x} rdx={:x} r8={:x} r9={:x} rsp={:x}",
+                    func_ptr, func_ptr - exe, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9, ctx.rsp);
+                rtdiag_hex_dump("weird E8 rcx", ctx.rcx, 0x40);
+                rtdiag_hex_dump("weird E8 callee bytes", func_ptr, 0x140);
+
+                const auto* diag_stack = (const uintptr_t*)(ctx.rsp + 0x20);
+                if (!IsBadReadPtr((void*)diag_stack, 12 * sizeof(uintptr_t))) {
+                    for (int i = 0; i < 12; ++i) {
+                        SPDLOG_INFO("[RTDiag] weird E8 stack_args[{}] = {:x}", i, diag_stack[i]);
+                    }
+                }
+            }
+
             // RDX check is to make sure RDX is a pointer and not something like the width which would be a relatively small integer
             if (rtm->is_using_texture_desc && rtm->is_version_greq_5_1 && ctx.rdx >= 65535) {
                 SPDLOG_INFO("Calling UE5 texture desc version of texture create");
@@ -42269,6 +42304,14 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     texture_source = "RAX";
                 } else {
                     SPDLOG_ERROR(" RAX is bad! Can't get texture!");
+
+                    if (profile_overrides().rt_diagnostics) {
+                        SPDLOG_INFO("[RTDiag] post hook: rax={:x} rcx={:x} rdx={:x} r8={:x} r9={:x} hook_ref={:x}",
+                            ctx.rax, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9, (uintptr_t)rtm->texture_hook_ref);
+                        rtdiag_hex_dump("post hook rax", ctx.rax, 0x40);
+                        rtdiag_hex_dump("post hook hook_ref", (uintptr_t)rtm->texture_hook_ref, 0x40);
+                        rtdiag_hex_dump("post hook weird E8 slot", g_diag_weird_e8_slot.load(), 0x40);
+                    }
                 }
             }
         }
