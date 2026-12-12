@@ -6683,6 +6683,26 @@ ThreadWorker<void>& get_nascar25_ui_resource_worker() {
     return worker;
 }
 
+bool supports_ue55_dedicated_ui_target_builtin();
+bool supports_ue55_dedicated_ui_target_for_current_game();
+
+// Dedicated UI resource queue for games that opt into the Slate output redirect through
+// profile_overrides.txt (slate_output_redirect=true) and whose view-extension discovery never completes,
+// so PreRenderViewFamily_RenderThread is never hooked and the general RenderThreadWorker is never pumped.
+// DrawWindow is a render-thread callback that does not depend on that discovery, so the Slate hook pumps
+// this queue (only this queue) after Slate finishes, the same way the UE5.8 UI queue is serviced.
+ThreadWorker<void>& get_generic_slate_ui_resource_worker() {
+    static ThreadWorker<void> worker{};
+    return worker;
+}
+
+bool should_use_generic_slate_ui_resource_worker() {
+    return g_framework != nullptr && g_framework->is_dx12() &&
+        !supports_ue55_dedicated_ui_target_builtin() &&
+        supports_ue55_dedicated_ui_target_for_current_game() &&
+        g_hook != nullptr && !g_hook->has_seen_prerender_viewfamily();
+}
+
 ThreadWorker<void>& get_dedicated_ui_resource_worker() {
     if (swgr_ue574_dx12_runtime()) { return get_swgr_ui_resource_worker(); }
     // Keep this queue independent of Native Fix and generic PreRender discovery,
@@ -6693,6 +6713,10 @@ ThreadWorker<void>& get_dedicated_ui_resource_worker() {
 
     if (should_use_ue58_slate_ui_resource_worker()) {
         return get_ue58_slate_ui_resource_worker();
+    }
+
+    if (should_use_generic_slate_ui_resource_worker()) {
+        return get_generic_slate_ui_resource_worker();
     }
 
     return RenderThreadWorker::get();
@@ -39065,6 +39089,10 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
             get_ue58_slate_ui_resource_worker().execute();
             g_hook->get_render_target_manager()->service_ue58_ui_initialization(uevr::ue58_ui::Source::Slate);
         }
+
+        // Always safe: an empty queue is a no-op, and a job queued before PreRender was seen must still
+        // finish if PreRender shows up later.
+        get_generic_slate_ui_resource_worker().execute();
     }};
 
     auto viewport_info = (sdk::FViewportInfo*)a3;
