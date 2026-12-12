@@ -46407,6 +46407,22 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                 && utility::scan(fn, ue57_desc_copy_scan_size, "48 83 C2 38").has_value();
         };
 
+        // A tiny "constructor-like" thunk: Object* f(Object* this, bool b) { helper(this, b); return this; }.
+        // In UE4.26 D3D11 (SorceressTale) the first E8 call after AllocateRenderTargetTexture is such a
+        // stack-object constructor, not RHICreateTargetableShaderResource2D. Hooking it with the texture-create
+        // ABI crashes the game or never yields a texture, so the scan must skip it and keep looking.
+        auto is_stack_object_constructor_thunk = [](uintptr_t fn) {
+            constexpr size_t thunk_size = 0x1a;
+
+            if (fn == 0 || !is_executable_process_range(fn, thunk_size)) {
+                return false;
+            }
+
+            const auto match = utility::scan(fn, thunk_size,
+                "40 53 48 83 EC 20 0F B6 D2 48 8B D9 E8 ? ? ? ? 48 8B C3 48 83 C4 20 5B C3");
+            return match.has_value() && *match == fn;
+        };
+
         auto is_ue56_stack_scope_constructor_call = [](uintptr_t callsite) {
             if (!is_ue_5_6_dx12_backend() ||
                 callsite < 0x20 ||
@@ -46703,6 +46719,9 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                             SPDLOG_INFO("[BufferedRT] Rejected FName constructor {:x}; validated RHI allocator call {:x} slot={:x}",
                                 fn, recovered->callsite, recovered->vtable_offset);
                             return false;
+                        } else if (is_stack_object_constructor_thunk(fn)) {
+                            SPDLOG_INFO("Skipping stack-object constructor thunk {:x} at {:x}; continuing to the real texture-create call", fn, ip);
+                            next_call_is_not_the_right_one = true;
                         } else if (is_ue56_stack_scope_constructor_call(ip)) {
                             // This UE5.6 LLM/scope constructor sits immediately
                             // after AllocateRenderTargetTexture. Hooking it with
