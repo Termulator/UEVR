@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -6901,6 +6902,8 @@ bool supports_ue55_dedicated_ui_target_builtin() {
 //   viewport_adoption     = true|false   force FSceneViewport render target adoption on/off (UE5.5/5.6)
 //   scene_target_fallback = auto|off     generic UE5.7 scene target recovery (default auto)
 // Overrides never bypass the validation done by the hooks themselves.
+void install_crash_logger();
+
 struct ProfileOverrides {
     std::optional<bool> slate_output_redirect{};
     std::optional<bool> viewport_adoption{};
@@ -6909,6 +6912,7 @@ struct ProfileOverrides {
     bool stereo_draw_fallback_off{false};
     bool stereo_draw_fallback_force{false};
     bool pre_texture_ui_replay_off{false};
+    bool crash_logger{false};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -6966,6 +6970,9 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "crash_logger") {
+                    // on | off (default off): log fatal-class exceptions to crash_log.txt in the game's folder
+                    overrides.crash_logger = (value == "on" || value == "true" || value == "1" || value == "yes");
                 } else if (key == "pre_texture_ui_replay") {
                     // auto (default) | off : the duplicate texture-create call used to make the dedicated UI texture
                     overrides.pre_texture_ui_replay_off = (value == "off" || value == "false" || value == "0" || value == "no");
@@ -6982,8 +6989,13 @@ const ProfileOverrides& profile_overrides() {
                 }
             }
 
-            SPDLOG_INFO("[ProfileOverrides] Loaded {}: pre_texture_ui_replay={} stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+            if (overrides.crash_logger) {
+                install_crash_logger();
+            }
+
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: crash_logger={} pre_texture_ui_replay={} stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
                 path.string(),
+                overrides.crash_logger ? "on" : "off",
                 overrides.pre_texture_ui_replay_off ? "off" : "auto",
                 overrides.stereo_draw_fallback_force ? "force" : (overrides.stereo_draw_fallback_off ? "off" : "auto"),
                 overrides.rt_diagnostics ? "true" : "false",
@@ -6997,6 +7009,279 @@ const ProfileOverrides& profile_overrides() {
     }();
 
     return result;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Crash logger (profile_overrides.txt: crash_logger=on). A vectored exception handler that records
+// fatal-class exceptions (access violation, stack overflow, illegal instruction, heap corruption, ...) with
+// the faulting module+offset, registers, and a heuristic call stack, so a crash like "game dies when I press
+// Start" names its own cause. It writes with raw Win32 file calls (no spdlog, no heap allocation, no locks the
+// crashing thread could be holding) to crash_log.txt in the game's UEVR folder. It never handles the exception:
+// it always returns EXCEPTION_CONTINUE_SEARCH. First-chance exceptions that the code handles itself (emulation,
+// SEH guards) are logged too, as one short line each, so the LAST lines before the process dies are the fatal one.
+// ---------------------------------------------------------------------------------------------------------
+HANDLE g_crash_log_file{INVALID_HANDLE_VALUE};
+std::atomic<int> g_crash_log_lines{0};
+std::atomic<int> g_crash_detail_blocks{0};
+std::atomic<ULONGLONG> g_crash_last_exception_tick{0};
+constexpr int k_crash_log_max_lines = 900;
+constexpr int k_crash_seen_slots = 128;
+uintptr_t g_crash_seen_address[k_crash_seen_slots]{};
+uint32_t g_crash_seen_code[k_crash_seen_slots]{};
+uint8_t g_crash_seen_count[k_crash_seen_slots]{};
+std::atomic<int> g_crash_seen_used{0};
+
+void crash_log_write(const char* text) {
+    if (g_crash_log_file == INVALID_HANDLE_VALUE || text == nullptr) {
+        return;
+    }
+
+    if (g_crash_log_lines.fetch_add(1) >= k_crash_log_max_lines) {
+        return;
+    }
+
+    DWORD written = 0;
+    WriteFile(g_crash_log_file, text, (DWORD)std::strlen(text), &written, nullptr);
+    FlushFileBuffers(g_crash_log_file);
+}
+
+bool crash_log_readable(uintptr_t address, size_t size) {
+    if (address == 0) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+
+    if (VirtualQuery((const void*)address, &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+
+    const auto region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return address + size <= region_end;
+}
+
+// "Module.dll+0xRVA" for an address, or "0xADDR (no module)".
+void crash_log_describe(uintptr_t address, char* out, size_t capacity) {
+    HMODULE module{};
+
+    if (address != 0 &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)address, &module) && module != nullptr)
+    {
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(module, path, MAX_PATH);
+        const wchar_t* name = path;
+
+        for (const wchar_t* p = path; *p != 0; ++p) {
+            if (*p == L'\\' || *p == L'/') {
+                name = p + 1;
+            }
+        }
+
+        char narrow[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, (int)sizeof(narrow) - 1, nullptr, nullptr);
+        std::snprintf(out, capacity, "%s+0x%llx", narrow, (unsigned long long)(address - (uintptr_t)module));
+        return;
+    }
+
+    std::snprintf(out, capacity, "0x%llx (no module)", (unsigned long long)address);
+}
+
+bool crash_log_is_interesting(DWORD code) {
+    switch (code) {
+    case 0xC0000005: // access violation
+    case 0xC0000006: // in-page error
+    case 0xC00000FD: // stack overflow
+    case 0xC000001D: // illegal instruction
+    case 0xC0000096: // privileged instruction
+    case 0xC0000094: // integer divide by zero
+    case 0xC0000025: // non-continuable exception
+    case 0xC0000374: // heap corruption
+    case 0xC0000409: // stack buffer overrun / fail fast
+    case 0xC0000420: // assertion failure
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Heuristic: does this value look like the return address of a CALL instruction in executable memory?
+bool crash_log_looks_like_return_address(uintptr_t a) {
+    if (!crash_log_readable(a - 8, 8)) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+
+    if (VirtualQuery((const void*)a, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+    {
+        return false;
+    }
+
+    const auto* b = (const uint8_t*)a;
+
+    return b[-5] == 0xE8 ||                                  // call rel32
+           (b[-6] == 0xFF && b[-5] == 0x15) ||               // call [rip+disp32]
+           (b[-2] == 0xFF && (b[-1] & 0xF8) == 0xD0) ||      // call reg
+           (b[-3] == 0xFF && (b[-2] & 0xF8) == 0x50) ||      // call [reg+disp8]
+           (b[-6] == 0xFF && (b[-5] & 0xF8) == 0x90);        // call [reg+disp32]
+}
+
+LONG CALLBACK crash_logger_veh(PEXCEPTION_POINTERS info) {
+    thread_local bool in_handler = false;
+
+    if (in_handler || info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const auto* rec = info->ExceptionRecord;
+    const auto* ctx = info->ContextRecord;
+
+    if (!crash_log_is_interesting(rec->ExceptionCode)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    in_handler = true;
+
+    const auto address = (uintptr_t)rec->ExceptionAddress;
+    const auto now_tick = GetTickCount64();
+
+    // Per (code, address) occurrence count, used to give full detail to the first few and to isolated events.
+    int slot = -1;
+    const int used = g_crash_seen_used.load();
+
+    for (int i = 0; i < used && i < k_crash_seen_slots; ++i) {
+        if (g_crash_seen_address[i] == address && g_crash_seen_code[i] == rec->ExceptionCode) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        const int idx = g_crash_seen_used.fetch_add(1);
+
+        if (idx < k_crash_seen_slots) {
+            g_crash_seen_address[idx] = address;
+            g_crash_seen_code[idx] = rec->ExceptionCode;
+            g_crash_seen_count[idx] = 0;
+            slot = idx;
+        }
+    }
+
+    const int occurrence = slot >= 0 ? (int)g_crash_seen_count[slot] : 99;
+
+    if (slot >= 0 && g_crash_seen_count[slot] < 250) {
+        ++g_crash_seen_count[slot];
+    }
+
+    const auto last_tick = g_crash_last_exception_tick.exchange(now_tick);
+    const bool isolated = last_tick == 0 || now_tick - last_tick > 1000;
+    const bool detailed = (occurrence < 3 || isolated) && g_crash_detail_blocks.fetch_add(1) < 120;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    char where[256]{};
+    crash_log_describe(address, where, sizeof(where));
+
+    char line[512]{};
+    const char* access = "";
+    char access_buf[128]{};
+
+    if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2) {
+        const char* kind = rec->ExceptionInformation[0] == 0 ? "read" : (rec->ExceptionInformation[0] == 1 ? "write" : "execute(DEP)");
+        std::snprintf(access_buf, sizeof(access_buf), " %s of 0x%llx", kind, (unsigned long long)rec->ExceptionInformation[1]);
+        access = access_buf;
+    }
+
+    std::snprintf(line, sizeof(line),
+        "[%04d-%02d-%02d %02d:%02d:%02d.%03d] [CrashLog] code=0x%08lX%s at %s tid=%lu occurrence=%d%s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        (unsigned long)rec->ExceptionCode, access, where, (unsigned long)GetCurrentThreadId(), occurrence + 1,
+        detailed ? "" : " (summary only)");
+    crash_log_write(line);
+
+    if (detailed) {
+        std::snprintf(line, sizeof(line),
+            "[CrashLog]   rip=%llx rsp=%llx rax=%llx rcx=%llx rdx=%llx r8=%llx r9=%llx rbx=%llx rsi=%llx rdi=%llx\r\n",
+            (unsigned long long)ctx->Rip, (unsigned long long)ctx->Rsp, (unsigned long long)ctx->Rax,
+            (unsigned long long)ctx->Rcx, (unsigned long long)ctx->Rdx, (unsigned long long)ctx->R8,
+            (unsigned long long)ctx->R9, (unsigned long long)ctx->Rbx, (unsigned long long)ctx->Rsi,
+            (unsigned long long)ctx->Rdi);
+        crash_log_write(line);
+
+        // Heuristic call stack: scan up to 1024 qwords above RSP for values that look like return addresses.
+        const auto rsp = (uintptr_t)ctx->Rsp;
+        int found = 0;
+
+        for (size_t i = 0; i < 1024 && found < 18; ++i) {
+            const auto slot_address = rsp + i * sizeof(uintptr_t);
+
+            if (!crash_log_readable(slot_address, sizeof(uintptr_t))) {
+                break;
+            }
+
+            const auto value = *(const uintptr_t*)slot_address;
+
+            if (value < 0x10000 || !crash_log_looks_like_return_address(value)) {
+                continue;
+            }
+
+            char frame[256]{};
+            crash_log_describe(value, frame, sizeof(frame));
+            std::snprintf(line, sizeof(line), "[CrashLog]   stack[rsp+0x%zx] -> %s\r\n", i * sizeof(uintptr_t), frame);
+            crash_log_write(line);
+            ++found;
+        }
+
+        // The faulting instruction bytes, to cross-check against a disassembler.
+        if (crash_log_readable(address, 16)) {
+            const auto* bytes = (const uint8_t*)address;
+            std::snprintf(line, sizeof(line),
+                "[CrashLog]   bytes@rip: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]);
+            crash_log_write(line);
+        }
+    }
+
+    in_handler = false;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void install_crash_logger() {
+    static std::atomic<bool> installed{false};
+
+    if (installed.exchange(true)) {
+        return;
+    }
+
+    try {
+        const auto path = Framework::get_persistent_dir("crash_log.txt").wstring();
+        g_crash_log_file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    } catch (...) {
+        g_crash_log_file = INVALID_HANDLE_VALUE;
+    }
+
+    if (g_crash_log_file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char header[256]{};
+    std::snprintf(header, sizeof(header),
+        "\r\n===== [CrashLog] session started %04d-%02d-%02d %02d:%02d:%02d (pid %lu). The LAST lines before the process dies are the fatal one. =====\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, (unsigned long)GetCurrentProcessId());
+    crash_log_write(header);
+
+    // FirstHandler = 0: run after the handlers that may recover from the exception themselves.
+    AddVectoredExceptionHandler(0, crash_logger_veh);
 }
 
 // True for every game that already has its own built-in profile. The generic fallbacks below
