@@ -61,6 +61,8 @@ struct VRRenderTargetManager_418;
 struct UCanvas;
 struct IStereoLayers;
 
+namespace uevr::openxr_submit_guard { struct StaleCapture; }
+
 namespace sdk {
 struct FSceneViewStateInterface;
 class FViewport;
@@ -91,6 +93,7 @@ public:
         std::optional<uevr::ue58_owned_ui::Resource> ue58_owned_resource{};
         std::optional<uevr::swgr_owned::Resource> swgr_owned_resource{};
         std::optional<uevr::hellraiser_capture::Resource> womansim_owned_resource{};
+        std::optional<uevr::subnautica2_beta::proton_capture::Resource> subnautica2_proton_resource{};
     };
 
     struct Everspace2D3D12SceneTargetSnapshot {
@@ -372,7 +375,7 @@ public:
         return m_viewport_force_separate_rt_offset; 
     }
 
-    bool create_scene_capture();
+    bool create_scene_capture(uint64_t missing_proton_owner_generation = 0);
     void destroy_scene_capture();
 
     sdk::UTexture* get_scene_capture_utexture();
@@ -416,7 +419,8 @@ protected:
         uint64_t generation,
         const uevr::ue58_owned_ui::Resource* ue58_owned_resource = nullptr,
         IUnknown* validated_native = nullptr,
-        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr);
+        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr,
+        const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource = nullptr);
     std::shared_ptr<const SceneCaptureTargetSnapshot> get_preservable_scene_capture_for_same_size_reallocation(
         uint32_t width,
         uint32_t height) const;
@@ -922,7 +926,8 @@ public:
 
     std::shared_ptr<const NativeStereoFramePacket> get_native_stereo_frame_packet_for_submit(
         int32_t render_frame, uevr::native_frame::Backend backend = uevr::native_frame::Backend::unknown,
-        uevr::native_frame::Ticket* diagnostic_ticket = nullptr) const;
+        uevr::native_frame::Ticket* diagnostic_ticket = nullptr,
+        uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard = nullptr) const;
     bool ue59_dx11_split_pending(int32_t render_frame) const;
     void note_native_stereo_frame_packet_consumed(uint64_t serial,
         const uevr::ue59_native::dx11::Binding* submitted_dx11_binding = nullptr);

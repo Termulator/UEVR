@@ -30,6 +30,7 @@
 
 #include <nlohmann/json.hpp>
 #include "NativeFrameDiagnosticsJson.hpp"
+#include "NativeOpenXRSubmitGuard.hpp"
 #include <spdlog/spdlog.h>
 #include <utility/Memory.hpp>
 #include <utility/Module.hpp>
@@ -62,6 +63,7 @@
 #include "utility/HookDiagnostics.hpp"
 #include "utility/VirtualSlotValidation.hpp"
 #include "utility/SceneStateValidation.hpp"
+#include "utility/VtableExecutableValidation.hpp"
 #include "UE521ViewExtensionCode.hpp"
 #include <sdk/KtjLStereoBootstrap.hpp>
 #include <sdk/KingdomHearts3Runtime.hpp>
@@ -2441,6 +2443,52 @@ const Subnautica2ShippingRuntime* subnautica2_shipping_dx12_runtime() {
             version.dwFileVersionMS, version.dwFileVersionLS, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp)};
     }();
     return shipping ? &*shipping : nullptr;
+}
+
+const uevr::subnautica2_beta::ShippingCodeImage* subnautica2_proton_capture_runtime() {
+    static const bool wine = [] {
+        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    if (!wine) { return nullptr; }
+
+    const auto* shipping = subnautica2_shipping_dx12_runtime();
+    if (!shipping || !shipping->exact_layout) { return nullptr; }
+    const auto vr = VR::get();
+    const auto runtime = vr ? vr->get_runtime() : nullptr;
+    return uevr::subnautica2_beta::proton_capture::selected(
+        shipping->exact_layout, wine, runtime && runtime->is_openxr(), vr && vr->is_native_stereo_fix_enabled())
+        ? &shipping->image : nullptr;
+}
+
+float subnautica2_proton_capture_display_gamma(const sdk::FRenderTarget*) try {
+    const auto* image = subnautica2_proton_capture_runtime();
+    const auto* rtm = g_hook ? g_hook->get_render_target_manager() : nullptr;
+    const auto* viewport = rtm ? rtm->get_view_family_render_target() : nullptr;
+    if (image && viewport) {
+        const auto getter = uevr::subnautica2_beta::proton_capture::viewport_gamma(
+            *image, sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(viewport));
+        if (getter) {
+            const auto gamma = reinterpret_cast<float (*)(const sdk::FRenderTarget*)>(*getter)(viewport);
+            if (std::isfinite(gamma) && gamma > 0.0f) { return gamma; }
+        }
+    }
+    return 2.2f;
+} catch (...) {
+    return 2.2f;
+}
+
+const uintptr_t* subnautica2_proton_capture_table(const uevr::subnautica2_beta::ShippingCodeImage& image) {
+    namespace proof = uevr::subnautica2_beta::proton_capture;
+    // Linked renderers can still reference retired captures. Never reuse or edit their table.
+    static const auto table = [&] {
+        auto validated = proof::validated_table(image, sdk::discovery::process_memory());
+        if (validated) {
+            (*validated)[proof::gamma_slot] = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_display_gamma);
+        }
+        return validated;
+    }();
+    return table ? table->data() : nullptr;
 }
 
 bool subnautica2_is_current_game() {
@@ -10655,9 +10703,8 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
         return false;
     }
 
-    if (!is_readable_process_range(address, sizeof(*command)) ||
-        !is_writable_process_range(address, sizeof(void*)))
-    {
+    // The whole command must fit in one region, so writable also proves readable.
+    if (!is_writable_process_range(address, sizeof(*command))) {
         reason = "unreadable or non-writable command";
         return false;
     }
@@ -12854,23 +12901,13 @@ std::optional<uintptr_t> resolve_pokemon_emerald_begin_rendering_viewfamilies() 
 }
 
 bool looks_like_virtual_function_table(uintptr_t table) {
-    if (!is_readable_process_range(table, sizeof(uintptr_t) * 12)) {
+    std::array<uintptr_t, 12> entries{};
+    if (!is_readable_process_range(table, sizeof(entries))) {
         return false;
     }
 
-    auto executable_entries = 0;
-
-    for (auto i = 0; i < 12; ++i) {
-        const auto fn = ((uintptr_t*)table)[i];
-
-        if (fn == 0 || !is_executable_process_range(fn, 1)) {
-            continue;
-        }
-
-        ++executable_entries;
-    }
-
-    return executable_entries >= 6;
+    std::memcpy(entries.data(), reinterpret_cast<const void*>(table), sizeof(entries));
+    return utility::validation::has_executable_vtable_entries(entries);
 }
 
 template <typename T>
@@ -12996,7 +13033,7 @@ struct GhostingFixOwnerCandidate {
 };
 
 bool ghosting_is_valid_scene_state(sdk::FSceneViewStateInterface* state) {
-    if (state == nullptr || !is_readable_process_range((uintptr_t)state, sizeof(uintptr_t))) {
+    if (state == nullptr) {
         return false;
     }
 
@@ -26220,18 +26257,18 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
             }
         }
 
-        const bool has_valid_pair =
+        // This proof is only for bootstrap scheduling, not the remap above.
+        const bool bootstrap_pair_satisfied =
+            bootstrap_enabled &&
+            ghosting_pair.orientation_confirmed &&
+            ghosting_pair.eye_state[0] != nullptr &&
+            ghosting_pair.eye_state[1] != nullptr &&
+            ghosting_pair.eye_state[0] != ghosting_pair.eye_state[1] &&
             is_valid_scene_state(ghosting_pair.eye_state[0]) &&
             is_valid_scene_state(ghosting_pair.eye_state[1]) &&
-            ghosting_pair.eye_state[0] != ghosting_pair.eye_state[1] &&
-            ghosting_pair.orientation_confirmed;
-        const bool medium_needs_owner_bootstrap =
-            medium_is_current_game() &&
-            has_valid_pair &&
-            ghosting_state != GhostingFixState::NaturallySeparated &&
-            !ghosting_pair.owner.verified;
-        const bool bootstrap_pair_satisfied =
-            has_valid_pair && !medium_needs_owner_bootstrap;
+            !(medium_is_current_game() &&
+                ghosting_state != GhostingFixState::NaturallySeparated &&
+                !ghosting_pair.owner.verified);
 
         if (!bootstrap_enabled) {
             // Toggling Bootstrap off is the explicit safe reset. If it is
@@ -28063,7 +28100,25 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     sdk::FTextureRenderTargetResource* rtrsrc{};
     sdk::FRenderTarget* rtfrt{};
     FRHITexture2D* scene_capture_rhi{};
-    if (womansim_capture) {
+    const auto* subnautica2_proton = subnautica2_proton_capture_runtime();
+    const bool subnautica2_proton_capture = subnautica2_proton != nullptr ||
+        (native_capture_snapshot && native_capture_snapshot->subnautica2_proton_resource);
+    if (subnautica2_proton_capture) {
+        namespace proof = uevr::subnautica2_beta::proton_capture;
+        if (subnautica2_proton && rt && native_capture_snapshot && native_capture_snapshot->subnautica2_proton_resource &&
+            reinterpret_cast<uintptr_t>(rt) == native_capture_snapshot->owner_texture &&
+            native_capture_snapshot->generation == rtm->get_scene_capture_generation())
+        {
+            const auto table = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_table(*subnautica2_proton));
+            const auto live = proof::read_owned(*subnautica2_proton, sdk::discovery::process_memory(),
+                native_capture_snapshot->owner_texture, native_capture_snapshot->width,
+                native_capture_snapshot->height, table);
+            if (live == native_capture_snapshot->subnautica2_proton_resource) {
+                rtfrt = reinterpret_cast<sdk::FRenderTarget*>(live->resource + proof::target_offset);
+                scene_capture_rhi = reinterpret_cast<FRHITexture2D*>(live->rhi_texture);
+            }
+        }
+    } else if (womansim_capture) {
         // The owned publisher deliberately does not seed global texture offsets.
         if (native_capture_snapshot != nullptr && native_capture_snapshot->womansim_owned_resource &&
             rt != nullptr && reinterpret_cast<uintptr_t>(rt) == native_capture_snapshot->owner_texture &&
@@ -28137,7 +28192,19 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             NativeStereoFixState::WaitingForTarget,
             womansim_capture ? "owned Woman Simulator capture does not match the current frame" :
                 "capture UObject/FRenderTarget/RHI generation did not match");
-        rtm->create_scene_capture();
+        if (subnautica2_proton_capture) {
+            if (native_capture_snapshot && native_capture_snapshot->generation == rtm->get_scene_capture_generation()) {
+                if (rt) {
+                    rtm->destroy_scene_capture();
+                } else if (subnautica2_proton && native_capture_snapshot->subnautica2_proton_resource) {
+                    // The weak UObject can expire on travel while the retained snapshot still looks ready.
+                    // Creation rechecks the owner on the game thread and leaves an in-flight handoff alone.
+                    rtm->create_scene_capture(native_capture_snapshot->generation);
+                }
+            }
+        } else {
+            rtm->create_scene_capture();
+        }
         call_original();
         return;
     }
@@ -29838,9 +29905,11 @@ void FFakeStereoRenderingHook::publish_native_stereo_frame_packet(
 
 std::shared_ptr<const FFakeStereoRenderingHook::NativeStereoFramePacket>
 FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t render_frame,
-    uevr::native_frame::Backend backend, uevr::native_frame::Ticket* diagnostic_ticket) const
+    uevr::native_frame::Backend backend, uevr::native_frame::Ticket* diagnostic_ticket,
+    uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard) const
 {
     namespace frame_diag = uevr::native_frame;
+    if (stale_capture_for_submit_guard != nullptr) { *stale_capture_for_submit_guard = {}; }
     const auto token = m_native_frame_diagnostics.control();
     auto ticket = token != 0 ? m_native_frame_diagnostics.ticket(token, 0) : frame_diag::Ticket{};
     ticket.submit_render = render_frame;
@@ -29907,6 +29976,15 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
     // that one-frame pipeline handoff; wider cross-frame reuse remains closed.
     if (!frame_diag::frame_window(render_frame_delta, engine_frame_delta, same_engine_frame_present_grace).accepted()) {
         record_outcome(frame_diag::Reason::stale_frames);
+        if (stale_capture_for_submit_guard != nullptr &&
+            m_native_stereo_fix_state.load(std::memory_order_acquire) == NativeStereoFixState::Active &&
+            packet->capture_generation == packet->capture->generation &&
+            packet->capture_generation != m_native_stereo_rejected_capture_generation.load(std::memory_order_acquire) &&
+            uevr::openxr_submit_guard::recent_consumed_stale_packet(render_frame_delta, engine_frame_delta,
+                same_engine_frame_present_grace, packet->serial, m_native_stereo_consumed_serial.load(std::memory_order_acquire))) {
+            // Report only identity; the rejected packet must not reach the compositor.
+            *stale_capture_for_submit_guard = {packet->capture_generation, packet->serial};
+        }
         SPDLOG_WARNING_EVERY_N_SEC(
             2,
             "[NativeStereoFix] Refusing stale submit packet packet_render_frame={} submit_render_frame={} "
@@ -32956,20 +33034,20 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 
     auto& vr = VR::get();
 
-    bool ghosting_bootstrap_ready = false;
-    {
-        std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
-        ghosting_bootstrap_ready = g_hook->m_sceneview_data.ghosting_bootstrap_ready;
-    }
-
     const bool wants_ghosting_bootstrap =
-        vr->is_ghosting_fix_enabled() &&
-        vr->is_ghosting_fix_bootstrap_enabled() &&
-        vr->is_using_afr() &&
-        !vr->is_native_stereo_fix_enabled() &&
-        !vr->is_splitscreen_compatibility_enabled() &&
-        !vr->is_sceneview_compatibility_enabled() &&
-        ghosting_bootstrap_ready;
+        uevr::vr_compatibility::ghosting_bootstrap_ready_when_eligible(
+            [&] {
+                return vr->is_ghosting_fix_enabled() &&
+                    vr->is_ghosting_fix_bootstrap_enabled() &&
+                    vr->is_using_afr() &&
+                    !vr->is_native_stereo_fix_enabled() &&
+                    !vr->is_splitscreen_compatibility_enabled() &&
+                    !vr->is_sceneview_compatibility_enabled();
+            },
+            [&] {
+                std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
+                return g_hook->m_sceneview_data.ghosting_bootstrap_ready;
+            });
     // ULocalPlayer can be created before UEVR installs the fake stereo device.
     // A valid GetDesiredNumberOfViews hook then cannot retroactively allocate
     // the missing right-eye ViewState. Preserve the established Native Fix
@@ -34670,14 +34748,17 @@ bool try_read_ue55_slate_draw_inputs(void* candidate, void* renderer, UE55SlateD
     return is_readable_process_range((uintptr_t)out.window, sizeof(void*));
 }
 
-bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out) {
+bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out,
+    uevr::ue59_slate::InputLayout ue59_layout = uevr::ue59_slate::InputLayout::unobserved)
+{
     if (sdk::ue59::is_runtime()) {
         if (!sdk::ue59::reviewed_runtime()) { return false; }
-        uevr::ue59_slate::DrawInputs raw{};
-        if (!sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), &raw, sizeof(raw))) { return false; }
-        const auto decoded = uevr::ue59_slate::decode(
-            {reinterpret_cast<const uint8_t*>(&raw), sizeof(raw)}, reinterpret_cast<uintptr_t>(renderer));
-        if (!decoded || !is_readable_process_range(decoded->window, sizeof(void*))) { return false; }
+        const auto size = uevr::ue59_slate::prefix_size(ue59_layout);
+        std::array<uint8_t, sizeof(uevr::ue59_slate::ViewportSnapshotInputs)> raw{};
+        if (!size || !sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), raw.data(), size)) { return false; }
+        const auto decoded = uevr::ue59_slate::decode({raw.data(), size}, reinterpret_cast<uintptr_t>(renderer), ue59_layout);
+        if (!decoded || !is_readable_process_range(decoded->window, sizeof(void*)) ||
+            !is_readable_process_range(decoded->viewport, sizeof(void*))) { return false; }
         out = {};
         out.renderer = reinterpret_cast<void*>(decoded->renderer);
         out.window_element_list = reinterpret_cast<void*>(decoded->elements);
@@ -34686,7 +34767,6 @@ bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55S
         out.cursor_position = {decoded->cursor[0], decoded->cursor[1]};
         out.scene_view_rect = {{decoded->scene.left, decoded->scene.top}, {decoded->scene.right, decoded->scene.bottom}};
         out.viewport_scale_ui = decoded->scale;
-        SPDLOG_INFO_ONCE("[UE5.9][SlateUI] Decoded the screenshot-aware draw-input prefix; engine retains screenshot ownership");
         return true;
     }
     if (is_ue_5_8()) {
@@ -39670,8 +39750,53 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
         return ret;
     }
 
+    namespace slate59 = uevr::ue59_slate;
+    auto ue59_layout = slate59::InputLayout::unobserved;
+    if (sdk::ue59::is_runtime()) {
+        if (!sdk::ue59::reviewed_runtime()) {
+            return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+        }
+        static thread_local uintptr_t observed_target{};
+        static thread_local auto observed_layout = slate59::InputLayout::unobserved;
+        const auto target = g_hook->m_slate_thread_hook.target_address();
+        if (observed_target != target) {
+            observed_target = target;
+            observed_layout = slate59::InputLayout::unobserved;
+        }
+        if (observed_layout == slate59::InputLayout::unobserved) {
+            // The two 5.9 packets share a renderer/window prefix. Let the stock draw's
+            // returned ViewportInfo reference identify which input actually owns it.
+            const auto previous_inside = g_hook->m_inside_slate_draw_window;
+            g_hook->m_inside_slate_draw_window = false;
+            utility::ScopeGuard restore{[&] { g_hook->m_inside_slate_draw_window = previous_inside; }};
+            slate59::LayoutProbe probe{};
+            const auto rcx = reinterpret_cast<uintptr_t>(renderer);
+            const auto rdx = reinterpret_cast<uintptr_t>(a2);
+            const bool read = sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(a4), &probe, sizeof(probe));
+            const bool renderer_first = read && probe.renderer == rcx && probe.renderer != rdx;
+            const bool output_first = read && probe.renderer == rdx && probe.renderer != rcx;
+            const auto sret = renderer_first ? rdx : output_first ? rcx : 0;
+            const bool can_observe = sret && is_readable_process_range(probe.window, sizeof(void*)) &&
+                is_writable_process_range(sret, sizeof(UE55SlateDrawWindowPassOutputs));
+            const auto ret = g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+            uintptr_t owner{};
+            if (can_observe && reinterpret_cast<uintptr_t>(ret) == sret && safe_read_value(sret, owner) &&
+                looks_like_vtable_object(reinterpret_cast<void*>(owner))) {
+                observed_layout = slate59::observe_layout(probe, renderer_first ? rcx : rdx, sret,
+                    reinterpret_cast<uintptr_t>(ret), owner);
+                if (observed_layout != slate59::InputLayout::unobserved) {
+                    SPDLOG_INFO("[UE5.9][SlateUI] Verified {} input prefix against returned ViewportInfo",
+                        observed_layout == slate59::InputLayout::viewport_snapshot ? "viewport snapshot" : "screenshot");
+                }
+            }
+            return ret;
+        }
+        ue59_layout = observed_layout;
+    }
+
     bool a4_is_ue_5_5_variant = try_read_ue55_slate_draw_inputs(a4, renderer, ue55_inputs);
-    bool a4_has_ue_5_5_full_inputs = a4_is_ue_5_5_variant && try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full);
+    bool a4_has_ue_5_5_full_inputs = a4_is_ue_5_5_variant &&
+        try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full, ue59_layout);
     bool ue55_inputs_are_from_windows_array = false;
     void* ue55_draw_window_outputs_ptr = a2;
 
@@ -39679,9 +39804,13 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
         // Some UE5.5 builds return FSlateDrawWindowPassOutputs by hidden sret
         // pointer, so RCX is the output struct and RDX is the renderer.
         a4_is_ue_5_5_variant = true;
-        a4_has_ue_5_5_full_inputs = try_read_ue55_slate_draw_inputs_full(a4, a2, ue55_inputs_full);
+        a4_has_ue_5_5_full_inputs = try_read_ue55_slate_draw_inputs_full(a4, a2, ue55_inputs_full, ue59_layout);
         ue55_draw_window_outputs_ptr = renderer;
         SPDLOG_INFO_ONCE("[SlateRHIRenderer::DrawWindow_RenderThread] Using UE 5.5 sret FSlateDrawWindowPassInputs layout");
+    }
+
+    if (ue59_layout != slate59::InputLayout::unobserved && !a4_has_ue_5_5_full_inputs) {
+        return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
     }
 
     const bool use_ue55_draw_windows_array_layout =
@@ -39702,7 +39831,8 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
 
     if (a4_is_ue_5_5_variant) {
         SPDLOG_INFO_ONCE("[SlateRHIRenderer::DrawWindow_RenderThread] Using UE 5.5 FSlateDrawWindowPassInputs layout");
-        viewport_info = ue55_inputs.viewport_info;
+        viewport_info = a4_has_ue_5_5_full_inputs && ue59_layout != slate59::InputLayout::unobserved
+            ? ue55_inputs_full.viewport_info : ue55_inputs.viewport_info;
     }
 
     if (subnautica2_beta_dx12_runtime() &&
@@ -42896,7 +43026,8 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
     uint64_t generation,
     const uevr::ue58_owned_ui::Resource* ue58_owned_resource,
     IUnknown* validated_native,
-    const uevr::hellraiser_capture::Resource* womansim_owned_resource)
+    const uevr::hellraiser_capture::Resource* womansim_owned_resource,
+    const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource)
 {
     if (owner_texture == nullptr || rhi_texture == nullptr ||
         generation == 0 || generation != scene_capture_generation.load(std::memory_order_acquire))
@@ -42914,6 +43045,10 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             (ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim || validated_native == nullptr ||
                 womansim_owned_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture))))
     {
+        return false;
+    }
+    if (subnautica2_proton_resource != nullptr &&
+        (validated_native == nullptr || subnautica2_proton_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture))) {
         return false;
     }
     const auto expected_width = static_cast<uint32_t>(VR::get()->get_hmd_width());
@@ -42986,6 +43121,11 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
                 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && bgra_compatible &&
                 desc.Width == expected_width && desc.Height == expected_height &&
                 desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+            if (subnautica2_proton_resource != nullptr) {
+                resource_valid = resource_valid && desc.SampleDesc.Quality == 0 &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0;
+            }
         }
     }
 
@@ -43035,6 +43175,25 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             return false;
         }
         snapshot->womansim_owned_resource = *womansim_owned_resource;
+    }
+    if (subnautica2_proton_resource != nullptr) {
+        namespace proof = uevr::subnautica2_beta::proton_capture;
+        const auto* image = subnautica2_proton_capture_runtime();
+        const auto* table = image ? subnautica2_proton_capture_table(*image) : nullptr;
+        if (table == nullptr) { return false; }
+        const auto stock_table = image->base + proof::target_table_rva;
+        const auto live = proof::read_owned(*image, sdk::discovery::process_memory(),
+            snapshot->owner_texture, expected_width, expected_height, stock_table);
+        if (!live || *live != *subnautica2_proton_resource) { return false; }
+
+        const auto slot = live->resource + proof::target_offset;
+        if (!is_writable_process_range(slot, sizeof(uintptr_t)) ||
+            generation != scene_capture_generation.load(std::memory_order_acquire) ||
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
+                const_cast<uintptr_t*>(table), reinterpret_cast<void*>(stock_table)) != reinterpret_cast<void*>(stock_table)) {
+            return false;
+        }
+        snapshot->subnautica2_proton_resource = *live;
     }
 
     if (generation != scene_capture_generation.load(std::memory_order_acquire)) {
@@ -45088,7 +45247,8 @@ FRHITexture2D* VRRenderTargetManager_Base::get_scene_capture_render_target() {
 
     // Retired/pending owned targets must not re-enter cached global discovery.
     if (swgr_ue574_dx12_runtime() || hellraiser_uses_validated_ue561_native_fix_capture_layout() ||
-        womansim_ue561_owned_capture_image() || abzu_native_fix_requested()) { return nullptr; }
+        womansim_ue561_owned_capture_image() || abzu_native_fix_requested() ||
+        subnautica2_proton_capture_runtime() != nullptr) { return nullptr; }
 
     if (this->in_flight_target != nullptr) {
         return nullptr;
@@ -45269,7 +45429,7 @@ void VRRenderTargetManager_Base::prepare_nascar_native_target(uintptr_t instance
     }
 }
 
-bool VRRenderTargetManager_Base::create_scene_capture() try {
+bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_owner_generation) try {
     if (uevr::nascar::is_target()) { return false; }
     if (womansim_ue561_owned_capture_image() && ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim) {
         return false;
@@ -45277,6 +45437,16 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     if (steady_clock_milliseconds() <
         scene_capture_retry_after_ms.load(std::memory_order_acquire))
     {
+        return false;
+    }
+
+    const auto proton_retry_is_current = [&](bool proton_path_active) {
+        const auto snapshot = get_scene_capture_target_snapshot();
+        return snapshot && uevr::subnautica2_beta::proton_capture::missing_owner_retry_matches(
+            missing_proton_owner_generation, get_scene_capture_generation(), snapshot->generation,
+            snapshot->subnautica2_proton_resource.has_value(), proton_path_active);
+    };
+    if (missing_proton_owner_generation != 0 && !proton_retry_is_current(subnautica2_proton_capture_runtime() != nullptr)) {
         return false;
     }
 
@@ -45289,14 +45459,14 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
 
         try {
-            GameThreadWorker::get().enqueue([this, request_serial]() {
+            GameThreadWorker::get().enqueue([this, request_serial, missing_proton_owner_generation]() {
                 scene_capture_creation_requested.store(false, std::memory_order_release);
 
                 if (scene_capture_request_serial.load(std::memory_order_acquire) != request_serial) {
                     return;
                 }
 
-                create_scene_capture();
+                create_scene_capture(missing_proton_owner_generation);
             });
         } catch (...) {
             scene_capture_creation_requested.store(false, std::memory_order_release);
@@ -45328,12 +45498,22 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
     }
 
-    // This is necessary for offset calculations to succeed.
-    if (FRHITexture2D::get_vtable() == nullptr) {
+    const auto* subnautica2_proton = subnautica2_proton_capture_runtime();
+    if (subnautica2_proton && !subnautica2_proton_capture_table(*subnautica2_proton)) {
+        SPDLOG_WARN_ONCE("[Subnautica2Shipping][ProtonCapture] CL-141370 capture accessors did not validate; preserving the original eye pair");
+        return false;
+    }
+    // The owned Proton path proves its own capture layout before using it.
+    if (!subnautica2_proton && FRHITexture2D::get_vtable() == nullptr) {
         SPDLOG_WARN("[VRRenderTargetManager] FRHITexture2D vtable is null, waiting for it to be set!");
         return false;
     }
 
+    if (missing_proton_owner_generation != 0) {
+        if (!proton_retry_is_current(subnautica2_proton != nullptr)) { return false; }
+        SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Recreating capture after generation {} lost its owner",
+            missing_proton_owner_generation);
+    }
     destroy_scene_capture();
     const auto generation = invalidate_scene_capture_generation("create");
     scene_capture_lifetime_active.store(true, std::memory_order_release);
@@ -45657,7 +45837,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     };
 
     RenderThreadWorker::ConditionalJobFunc render_thread_conditional_task =
-        [this, tgt, generation, fail_generation, recognized_stock_layout = false,
+        [this, tgt, generation, fail_generation, subnautica2_proton, recognized_stock_layout = false,
             abzu_owned_generation = use_abzu_legacy_target, abzu_holder = this->scene_capture_component,
             abzu_stability = sdk::abzu::StableCapture{},
             stability = uevr::ue58_owned_ui::StableResource{},
@@ -45668,6 +45848,10 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
 
         try {
+            if (subnautica2_proton && subnautica2_proton != subnautica2_proton_capture_runtime()) {
+                fail_generation();
+                return true;
+            }
             // A mode/toggle change cancels this owned job; it must never turn
             // a pending validated capture into a speculative generic scan.
             if ((ue561_owned_generation != UE561OwnedCaptureTitle::none &&
@@ -45691,7 +45875,28 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             std::optional<UE561OwnedCapture> ue561_owned{};
             std::optional<ValidatedNativeFixTextureChain> avowed_owned{};
             std::optional<sdk::abzu::Chain> abzu_owned{};
-            if (swgr_ue574_dx12_runtime()) {
+            std::optional<uevr::subnautica2_beta::proton_capture::Resource> subnautica2_owned{};
+            Microsoft::WRL::ComPtr<ID3D12Resource> subnautica2_native{};
+            if (subnautica2_proton) {
+                namespace proof = uevr::subnautica2_beta;
+                const auto width = VR::get()->get_hmd_width();
+                const auto height = VR::get()->get_hmd_height();
+                const auto memory = sdk::discovery::process_memory();
+                subnautica2_owned = proof::proton_capture::read_owned(*subnautica2_proton, memory,
+                    reinterpret_cast<uintptr_t>(tgt.get()), width, height,
+                    subnautica2_proton->base + proof::proton_capture::target_table_rva);
+                std::array<uint8_t, 0x54> desc{};
+                if (!subnautica2_owned || !memory.load(subnautica2_owned->rhi_texture, desc) ||
+                    !proof::rhi_shape(desc, width, height) ||
+                    !is_probable_d3d_native_resource(reinterpret_cast<void*>(subnautica2_owned->native_resource)) ||
+                    !utility::d3d12_resource::query(reinterpret_cast<IUnknown*>(subnautica2_owned->native_resource),
+                        subnautica2_native.GetAddressOf())) {
+                    SPDLOG_INFO_EVERY_N_SEC(2,
+                        "[Subnautica2Shipping][ProtonCapture] Waiting for initialized owner-backed right-eye texture; no offset scan");
+                    return false;
+                }
+                rhi_texture = reinterpret_cast<FRHITexture2D*>(subnautica2_owned->rhi_texture);
+            } else if (swgr_ue574_dx12_runtime()) {
                 swgr_owned = swgr_validate_owned_texture(tgt.get(),
                     static_cast<uint32_t>(VR::get()->get_hmd_width()),
                     static_cast<uint32_t>(VR::get()->get_hmd_height()));
@@ -45995,7 +46200,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             }};
             if (abzu_owned) {
                 if (!hook_abzu_frt(frt)) { return false; }
-            } else if (ue561_owned_generation != UE561OwnedCaptureTitle::womansim) {
+            } else if (!subnautica2_owned && ue561_owned_generation != UE561OwnedCaptureTitle::womansim) {
                 hook_frt(frt);
             }
 
@@ -46009,10 +46214,12 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                     ue58_owned ? &ue58_owned->identity : nullptr,
                     ue58_owned ? ue58_owned->native.Get() :
                         ue561_owned ? ue561_owned->chain.native_resource.Get() :
-                            avowed_owned ? avowed_owned->native_resource.Get() :
-                                abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) : nullptr,
+                        avowed_owned ? avowed_owned->native_resource.Get() :
+                        abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) :
+                        subnautica2_native.Get(),
                     ue561_owned_generation == UE561OwnedCaptureTitle::womansim && ue561_owned
-                        ? &ue561_owned->identity : nullptr))
+                        ? &ue561_owned->identity : nullptr,
+                    subnautica2_owned ? &*subnautica2_owned : nullptr))
             {
                 SPDLOG_INFO_EVERY_N_SEC(
                     2,
@@ -46021,6 +46228,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 return false;
             }
             keep_owned_gamma_hook = true;
+            if (subnautica2_owned) {
+                SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Published verified CL-141370 capture generation {}", generation);
+            }
             if (abzu_owned) {
                 SPDLOG_INFO("[ABZU][NativeFix] Published owned capture generation {}: Resource+0x60 TextureRHI+0x30 FRenderTarget+0x68; viewport gamma matched after linear RHI creation", generation);
             }
@@ -46073,7 +46283,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 SPDLOG_INFO("Scene capture texture fully created for generation {}!", generation);
             });
 
-            already_updated = true;
+            if (!subnautica2_proton) { already_updated = true; }
             return true;
         } catch (const std::exception& e) {
             SPDLOG_ERROR("[VRRenderTargetManager] Exception in create_scene_capture: {}", e.what());
