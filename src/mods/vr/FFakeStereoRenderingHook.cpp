@@ -7024,7 +7024,7 @@ HANDLE g_crash_log_file{INVALID_HANDLE_VALUE};
 std::atomic<int> g_crash_log_lines{0};
 std::atomic<int> g_crash_detail_blocks{0};
 std::atomic<ULONGLONG> g_crash_last_exception_tick{0};
-constexpr int k_crash_log_max_lines = 900;
+constexpr int k_crash_log_max_lines = 4000;
 constexpr int k_crash_seen_slots = 128;
 uintptr_t g_crash_seen_address[k_crash_seen_slots]{};
 uint32_t g_crash_seen_code[k_crash_seen_slots]{};
@@ -7103,6 +7103,7 @@ bool crash_log_is_interesting(DWORD code) {
     case 0xC0000374: // heap corruption
     case 0xC0000409: // stack buffer overrun / fail fast
     case 0xC0000420: // assertion failure
+    case 0x00000001: // UE FPlatformMisc::RaiseException(1) used by check()/crash paths
         return true;
     default:
         return false;
@@ -7177,6 +7178,18 @@ LONG CALLBACK crash_logger_veh(PEXCEPTION_POINTERS info) {
 
     if (slot >= 0 && g_crash_seen_count[slot] < 250) {
         ++g_crash_seen_count[slot];
+    }
+
+    // Harmless probes (IsBadReadPtr style) raise the same exception at the same address thousands of times.
+    // After the 3rd occurrence of a (code, address) pair stay silent, except for a short note at the 16th, 64th
+    // and 250th, so they cannot use up the log budget before the fatal exception happens.
+    if (slot >= 0 && occurrence >= 3) {
+        const int count = occurrence + 1;
+
+        if (count != 16 && count != 64 && count != 250) {
+            in_handler = false;
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
     }
 
     const auto last_tick = g_crash_last_exception_tick.exchange(now_tick);
@@ -44434,7 +44447,13 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
             // replace UWorld during travel, so keep the rooted UI object under
             // the persistent GameInstance instead of the retiring world.
             auto* world_context = (sdk::UObject*)world;
-            if (swgr_ue574_dx12_runtime() || uevr::nascar::is_target() || everspace2_is_current_game() ||
+            // [Fipetopia] Pressing Start travels MainMenu -> FipetWorld; UE then marks the old world's inner objects
+            // as garbage and asserts !IsRooted() on our rooted UI texture (crash seen in its CrashContext).
+            // Games that enabled the Slate redirect through profile_overrides.txt get the same protection.
+            const bool persistent_ui_outer_required = fipetopia_is_current_game() ||
+                (supports_ue55_dedicated_ui_target_for_current_game() && !supports_ue55_dedicated_ui_target_builtin());
+            if (persistent_ui_outer_required ||
+                swgr_ue574_dx12_runtime() || uevr::nascar::is_target() || everspace2_is_current_game() ||
                 stalker2_uses_ue55_draw_windows_array_layout() ||
                 pokemon_emerald_is_current_game() ||
                 sw_zero_company_ue56_is_current_game() ||
@@ -44477,6 +44496,10 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                         SPDLOG_INFO_EVERY_N_SEC(
                             2,
                             "[DeadIsland2][UE4.25][SlateUI] Delaying dedicated UI creation until the persistent GameInstance is ready");
+                    } else if (persistent_ui_outer_required) {
+                        SPDLOG_INFO_EVERY_N_SEC(
+                            2,
+                            "[SlateUI] Delaying dedicated UI creation until the persistent GameInstance is ready (travel-safe outer)");
                     } else {
                         SPDLOG_INFO_EVERY_N_SEC(
                             2,
