@@ -8652,7 +8652,14 @@ uint32_t VR::get_hmd_width() const {
         return g_framework->get_rt_size().x;
     }
 
-    return std::max<uint32_t>(get_runtime()->get_width(), 128);
+    // Round the per-eye width UP to a multiple of 16. The engine aligns the right eye's view rectangle
+    // (x = per-eye width, rounded up), so an unaligned width such as 2365 makes the right eye end at
+    // 2368 + 2365 = 4733 on a 4730-wide texture and D3D12's CopyTextureRegion check fails with E_INVALIDARG
+    // (Sapphire Safari, UE5.7.4: "Dest width out of bounds ... [4730, 1200, 1] ... to [4733, 1200, 1]").
+    // The swapchain, render target and copies all use this value, so they stay consistent. Widths that are
+    // already multiples of 16 (1904, 2064, ...) are unchanged.
+    const auto runtime_width = std::max<uint32_t>(get_runtime()->get_width(), 128);
+    return (runtime_width + 15u) & ~15u;
 }
 
 uint32_t VR::get_hmd_height() const {
