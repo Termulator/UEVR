@@ -6913,6 +6913,7 @@ struct ProfileOverrides {
     bool stereo_draw_fallback_force{false};
     bool pre_texture_ui_replay_off{false};
     bool crash_logger{false};
+    std::optional<bool> persistent_ui_outer{};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -6970,6 +6971,14 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "persistent_ui_outer") {
+                    // on: create the dedicated UI render target under the persistent GameInstance (travel-safe)
+                    // off: keep it under the world (old behavior)   auto (default): built-in per-game decision
+                    if (value == "on" || value == "true" || value == "1" || value == "yes") {
+                        overrides.persistent_ui_outer = true;
+                    } else if (value == "off" || value == "false" || value == "0" || value == "no") {
+                        overrides.persistent_ui_outer = false;
+                    }
                 } else if (key == "crash_logger") {
                     // on | off (default off): log fatal-class exceptions to crash_log.txt in the game's folder
                     overrides.crash_logger = (value == "on" || value == "true" || value == "1" || value == "yes");
@@ -6991,6 +7000,10 @@ const ProfileOverrides& profile_overrides() {
 
             if (overrides.crash_logger) {
                 install_crash_logger();
+            }
+
+            if (overrides.persistent_ui_outer.has_value()) {
+                SPDLOG_INFO("[ProfileOverrides] persistent_ui_outer={}", *overrides.persistent_ui_outer ? "on" : "off");
             }
 
             SPDLOG_INFO("[ProfileOverrides] Loaded {}: crash_logger={} pre_texture_ui_replay={} stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
@@ -44450,8 +44463,12 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
             // [Fipetopia] Pressing Start travels MainMenu -> FipetWorld; UE then marks the old world's inner objects
             // as garbage and asserts !IsRooted() on our rooted UI texture (crash seen in its CrashContext).
             // Games that enabled the Slate redirect through profile_overrides.txt get the same protection.
-            const bool persistent_ui_outer_required = fipetopia_is_current_game() ||
-                (supports_ue55_dedicated_ui_target_for_current_game() && !supports_ue55_dedicated_ui_target_builtin());
+            // From Another World (UE5.6.1) crashed with the same assertion on world travel.
+            const auto& ui_outer_override = profile_overrides().persistent_ui_outer;
+            const bool persistent_ui_outer_required = ui_outer_override.has_value()
+                ? *ui_outer_override
+                : (fipetopia_is_current_game() || from_another_world_ue56_is_current_game() ||
+                   (supports_ue55_dedicated_ui_target_for_current_game() && !supports_ue55_dedicated_ui_target_builtin()));
             if (persistent_ui_outer_required ||
                 swgr_ue574_dx12_runtime() || uevr::nascar::is_target() || everspace2_is_current_game() ||
                 stalker2_uses_ue55_draw_windows_array_layout() ||
