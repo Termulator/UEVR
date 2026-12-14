@@ -30777,21 +30777,31 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
         return;
     }
 
-    // okay well I think this evaluates to false all the time
-    // but apparently it has been working for a LONG TIME so I'm not going to touch this until after release
-    // (the else statement still handles everything... fine?)
-    const auto has_good_root = 
+    // Validate the command-list and root pointers before dereferencing them.
+    // IMPORTANT: equality binds more tightly than bitwise AND in C++; the old
+    // expression `pointer & 1 == 0` was parsed as `pointer & (1 == 0)`,
+    // making the test false for every pointer and forcing the Slate fallback.
+    // Parenthesize the alignment test so it actually checks the low bit.
+    const auto command_list_address = reinterpret_cast<uintptr_t>(cmd_list);
+    const bool command_list_readable =
         cmd_list != nullptr &&
-        ((uintptr_t)cmd_list & 1 == 0) &&
-        cmd_list->root != nullptr &&
-        ((uintptr_t)cmd_list->root & 1 == 0);
+        (command_list_address & (alignof(void*) - 1)) == 0 &&
+        !IsBadReadPtr(cmd_list, sizeof(void*));
+
+    auto* command_root = command_list_readable ? cmd_list->root : nullptr;
+    const auto command_root_address = reinterpret_cast<uintptr_t>(command_root);
+    const auto has_good_root =
+        command_list_readable &&
+        command_root != nullptr &&
+        (command_root_address & (alignof(void*) - 1)) == 0 &&
+        !IsBadReadPtr(command_root, sizeof(void*));
 
     // Hijack the top command in the command list so we can enqueue the render poses on the RHI thread
     if (has_good_root) {
         SPDLOG_INFO_ONCE("Command list root is good");
 
         if (!analyzed_root_already) try {
-            auto root = cmd_list->root;
+            auto root = command_root;
 
             auto analyze_for_ue5 = [&]() {
                 // Find the real command list.
@@ -30878,9 +30888,9 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
             enqueue_poses_on_slate_thread();
         } else try {
             if (!is_old_command_base) {
-                SceneViewExtensionAnalyzer::hook_new_rhi_command((sdk::FRHICommandBase_New*)cmd_list->root, frame_count + compensation);
+                SceneViewExtensionAnalyzer::hook_new_rhi_command((sdk::FRHICommandBase_New*)command_root, frame_count + compensation);
             } else {
-                SceneViewExtensionAnalyzer::hook_old_rhi_command((sdk::FRHICommandBase_Old*)cmd_list->root, frame_count + compensation);
+                SceneViewExtensionAnalyzer::hook_old_rhi_command((sdk::FRHICommandBase_Old*)command_root, frame_count + compensation);
             }
         } catch(...) {
             SPDLOG_INFO_ONCE("Failed to hook command list, falling back to Slate thread hook");
