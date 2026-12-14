@@ -7489,6 +7489,20 @@ bool generic_viewport_fallback_active() {
     }
 
     static std::atomic<int64_t> wait_start_ms{0};
+
+    // Automatic mode is strictly a LAST RESORT: only while no scene render target exists. A game whose normal
+    // hooks already produced one (Exodus: crashed 8 s after start in UEVRBackend while probing its viewport
+    // texture every frame) must never enter this path: the adoption code treats an active fallback as a
+    // "refresh" and skips its early return. If a target appears, the 8 s window restarts from scratch.
+    if (g_hook != nullptr) {
+        const auto rtm = g_hook->get_render_target_manager();
+
+        if (rtm != nullptr && rtm->get_render_target() != nullptr) {
+            wait_start_ms.store(0);
+            return false;
+        }
+    }
+
     const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t expected_start = 0;
