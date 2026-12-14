@@ -13,6 +13,10 @@
 #include <utility/Module.hpp>
 #include <utility/String.hpp>
 #include <imgui.h>
+#include <atomic>
+
+// Set from profile_overrides.txt (pose_diagnostics=on). Enables the [PoseDiag] submit statistics below.
+std::atomic<bool> g_uevr_pose_diagnostics{false};
 
 #include <sdk/CVar.hpp>
 #include <sdk/Globals.hpp>
@@ -2619,6 +2623,79 @@ OpenXR::PipelineState OpenXR::get_submit_state() {
     /*if (get_frame_state(this->internal_render_frame_count-1).predictedDisplayTime > last_submit_state.frame_state.predictedDisplayTime) {
         spdlog::warn("[VR] Frame state is older than previous frame state!");
     }*/
+
+    // [PoseDiag] Quantify how coherent the submitted pose is, once per 5 s (profile_overrides.txt: pose_diagnostics=on).
+    //  - lag: how many frames older the submitted state is than the newest internal frame
+    //  - angle/pos: how far the submitted pose is from the most recently located head pose (this is the
+    //    correction the compositor has to apply by reprojection; large values show up as snapping)
+    //  - display_dt: predictedDisplayTime of the submitted state minus the current one (negative = older)
+    //  - interval histogram: time between consecutive submits, in ms, to show uneven frame delivery
+    if (g_uevr_pose_diagnostics.load(std::memory_order_relaxed)) {
+        using clock = std::chrono::steady_clock;
+        static clock::time_point window_start{clock::now()};
+        static clock::time_point last_submit{};
+        static uint32_t samples{}, lag_sum{}, lag_max{}, lag_nonzero{};
+        static double angle_sum{}, angle_max{}, pos_sum{}, pos_max{};
+        static int64_t dt_sum{}, dt_min{INT64_MAX}, dt_max{INT64_MIN};
+        static uint32_t interval_hist[7]{};
+        static double interval_max_ms{};
+
+        const auto now = clock::now();
+
+        if (last_submit.time_since_epoch().count() != 0) {
+            const double ms = std::chrono::duration<double, std::milli>(now - last_submit).count();
+            interval_max_ms = std::max(interval_max_ms, ms);
+            const int bucket = ms < 8.0 ? 0 : ms < 14.0 ? 1 : ms < 19.0 ? 2 : ms < 25.0 ? 3 : ms < 31.0 ? 4 : ms < 40.0 ? 5 : 6;
+            ++interval_hist[bucket];
+        }
+
+        last_submit = now;
+
+        ++samples;
+        const uint32_t lag = this->internal_frame_count >= last_submit_state.frame_count
+            ? this->internal_frame_count - last_submit_state.frame_count : 0;
+        lag_sum += lag;
+        lag_max = std::max(lag_max, lag);
+        lag_nonzero += lag != 0 ? 1 : 0;
+
+        if (!last_submit_state.stage_views.empty() && !this->stage_views.empty()) {
+            const auto& a = last_submit_state.stage_views[0].pose;
+            const auto& b = this->stage_views[0].pose;
+            const double dot = std::abs((double)a.orientation.x * b.orientation.x + (double)a.orientation.y * b.orientation.y +
+                                        (double)a.orientation.z * b.orientation.z + (double)a.orientation.w * b.orientation.w);
+            const double angle = 2.0 * std::acos(std::min(1.0, dot)) * 57.29577951308232;
+            const double dx = (double)a.position.x - b.position.x, dy = (double)a.position.y - b.position.y,
+                         dz = (double)a.position.z - b.position.z;
+            const double pos_mm = std::sqrt(dx * dx + dy * dy + dz * dz) * 1000.0;
+            angle_sum += angle;
+            angle_max = std::max(angle_max, angle);
+            pos_sum += pos_mm;
+            pos_max = std::max(pos_max, pos_mm);
+        }
+
+        const int64_t dt = (int64_t)last_submit_state.frame_state.predictedDisplayTime - (int64_t)this->frame_state.predictedDisplayTime;
+        dt_sum += dt;
+        dt_min = std::min(dt_min, dt);
+        dt_max = std::max(dt_max, dt);
+
+        if (now - window_start >= std::chrono::seconds(5) && samples > 0) {
+            spdlog::info("[PoseDiag] submits={} lag_frames avg={:.2f} max={} nonzero={} | pose_vs_latest angle avg={:.3f}deg max={:.3f}deg "
+                         "pos avg={:.2f}mm max={:.2f}mm | display_dt avg={:.2f}ms min={:.2f}ms max={:.2f}ms",
+                samples, (double)lag_sum / samples, lag_max, lag_nonzero,
+                angle_sum / samples, angle_max, pos_sum / samples, pos_max,
+                (double)dt_sum / samples / 1e6, (double)dt_min / 1e6, (double)dt_max / 1e6);
+            spdlog::info("[PoseDiag] submit interval ms: <8={} 8-14={} 14-19={} 19-25={} 25-31={} 31-40={} 40+={} max={:.1f}",
+                interval_hist[0], interval_hist[1], interval_hist[2], interval_hist[3], interval_hist[4], interval_hist[5],
+                interval_hist[6], interval_max_ms);
+
+            window_start = now;
+            samples = lag_sum = lag_max = lag_nonzero = 0;
+            angle_sum = angle_max = pos_sum = pos_max = 0.0;
+            dt_sum = 0; dt_min = INT64_MAX; dt_max = INT64_MIN;
+            for (auto& h : interval_hist) { h = 0; }
+            interval_max_ms = 0.0;
+        }
+    }
 
     return last_submit_state;
 }
