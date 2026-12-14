@@ -170,6 +170,9 @@
 
 #include <tracy/Tracy.hpp>
 
+// Defined in runtimes/OpenXR.cpp. profile_overrides.txt: pose_diagnostics=on enables the [PoseDiag] statistics.
+extern std::atomic<bool> g_uevr_pose_diagnostics;
+
 //#define FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
 
 FFakeStereoRenderingHook* g_hook = nullptr;
@@ -6962,6 +6965,7 @@ struct ProfileOverrides {
     bool pre_texture_ui_replay_off{false};
     bool crash_logger{false};
     std::optional<bool> persistent_ui_outer{};
+    bool pose_diagnostics{false};
 };
 
 const ProfileOverrides& profile_overrides() {
@@ -7019,6 +7023,8 @@ const ProfileOverrides& profile_overrides() {
                     overrides.slate_output_redirect = parse_bool(value);
                 } else if (key == "viewport_adoption") {
                     overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "pose_diagnostics") {
+                    overrides.pose_diagnostics = (value == "on" || value == "true" || value == "1" || value == "yes");
                 } else if (key == "persistent_ui_outer") {
                     // on: create the dedicated UI render target under the persistent GameInstance (travel-safe)
                     // off: keep it under the world (old behavior)   auto (default): built-in per-game decision
@@ -7048,6 +7054,11 @@ const ProfileOverrides& profile_overrides() {
 
             if (overrides.crash_logger) {
                 install_crash_logger();
+            }
+
+            if (overrides.pose_diagnostics) {
+                g_uevr_pose_diagnostics.store(true, std::memory_order_relaxed);
+                SPDLOG_INFO("[ProfileOverrides] pose_diagnostics=on: [PoseDiag] statistics every 5 s");
             }
 
             if (overrides.persistent_ui_outer.has_value()) {
