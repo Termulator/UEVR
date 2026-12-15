@@ -39,7 +39,7 @@ namespace {
 // and takes the whole process down (e.g. BOTN / SexyGame-Win64-Shipping, read AV in a
 // wcslen-style loop right after "[UEngine] Searching for UEngine::Exec function...").
 // Nothing is written by that scan, so swallowing the fault is safe.
-bool safe_engine_exec(sdk::UGameEngine* engine, const std::wstring& command) {
+bool safe_engine_exec(sdk::UEngine* engine, const std::wstring& command) {
     __try {
         engine->exec(command);
         return true;
