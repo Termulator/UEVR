@@ -34,6 +34,24 @@ constexpr std::string_view cvars_data_txt_name = "cvars_data.txt";
 constexpr std::string_view user_script_txt_name = "user_script.txt";
 
 namespace {
+// Runs UEngine::exec behind SEH. The first call makes UESDK scan the game image for the
+// Exec function; on some games that scan follows a bogus pointer into a wide-string read
+// and takes the whole process down (e.g. BOTN / SexyGame-Win64-Shipping, read AV in a
+// wcslen-style loop right after "[UEngine] Searching for UEngine::Exec function...").
+// Nothing is written by that scan, so swallowing the fault is safe.
+bool safe_engine_exec(sdk::UGameEngine* engine, const std::wstring& command) {
+    __try {
+        engine->exec(command);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool g_console_exec_disabled{false};
+}
+
+namespace {
 uevr::cvar_existing_priority::Memory existing_priority_memory() {
     return {nullptr,
         [](void*, uintptr_t address, void* out, size_t size) {
@@ -1346,8 +1364,13 @@ void CVarManager::display_console() {
                         std::string entire_command_str{entire_command.data()};
                         GameThreadWorker::get().enqueue([entire_command_str]() {
                             auto engine = sdk::UGameEngine::get();
-                            if (engine != nullptr) {
-                                engine->exec(utility::widen(entire_command_str).data());
+                            if (engine != nullptr && !g_console_exec_disabled) {
+                                const auto wide_command = utility::widen(entire_command_str);
+
+                                if (!safe_engine_exec(engine, wide_command)) {
+                                    spdlog::error("[CVarManager] UEngine::exec faulted; disabling console exec for this session");
+                                    g_console_exec_disabled = true;
+                                }
                             }
                         });
                     }
@@ -2106,8 +2129,19 @@ void CVarManager::execute_console_script(sdk::UGameEngine* engine, const std::st
         }
 
         spdlog::debug("[execute_console_script] Attempting to execute \"{}\"", line);
+        if (g_console_exec_disabled) {
+            continue;
+        }
+
         CVarManager::record_global_command(line, "console_script");
-        engine->exec(utility::widen(line));
+
+        const auto wide_line = utility::widen(line);
+
+        if (!safe_engine_exec(engine, wide_line)) {
+            spdlog::error("[execute_console_script] UEngine::exec faulted on \"{}\"; "
+                          "disabling console script execution for this session", line);
+            g_console_exec_disabled = true;
+        }
     }
 
     spdlog::debug("[execute_console_script] done");
