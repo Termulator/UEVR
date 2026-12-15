@@ -771,6 +771,9 @@ Microsoft::WRL::ComPtr<ID3D12Resource> acquire_scene_target_resource(
         return nullptr;
     }
 
+    if (viewport_texture != nullptr) {
+        *viewport_texture = ue4_texture;
+    }
     if (is_from_another_world_current_game()) {
         // This game's FRHITexture vtable slot 5 is a null stub, so the generic
         // get_native_resource() cannot be trusted. Read the verified layout instead
@@ -785,9 +788,6 @@ Microsoft::WRL::ComPtr<ID3D12Resource> acquire_scene_target_resource(
             uevr::from_another_world::native_resource_address(memory, reinterpret_cast<uintptr_t>(ue4_texture)));
     }
 
-    if (viewport_texture != nullptr) {
-        *viewport_texture = ue4_texture;
-    }
     return (ID3D12Resource*)ue4_texture->get_native_resource();
 }
 
