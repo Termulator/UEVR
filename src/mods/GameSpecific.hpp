@@ -22,6 +22,14 @@ inline std::wstring lowercase_path(std::wstring_view path) {
     return lowered;
 }
 
+inline bool is_botn_executable_path(std::wstring_view path) {
+    const auto lowered = lowercase_path(path);
+    const auto separator = lowered.find_last_of(L"/\\");
+    const auto filename = std::wstring_view{lowered}.substr(
+        separator == std::wstring::npos ? 0 : separator + 1);
+    return filename == L"sexygame-win64-shipping.exe";
+}
+
 inline bool is_minecraft_dungeons_executable_path(std::wstring_view path) {
     const auto lowered = lowercase_path(path);
     const auto separator = lowered.find_last_of(L"/\\");

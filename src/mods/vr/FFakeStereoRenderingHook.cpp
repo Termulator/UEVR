@@ -18783,6 +18783,17 @@ bool FFakeStereoRenderingHook::hook() {
             SPDLOG_WARN("Failed to find version in executable");
         }
 
+        // BOTN's UE 4.27.3 executable uses a custom PE file version, so neither
+        // the generic engine scan nor the stock 4.27 file-version check matches.
+        // Its UE4.27 call layout requires the dedicated fallback below; routing
+        // it through the generic fallback installs an incompatible stereo device
+        // and crashes on the first LocalPlayer projection-data query.
+        const auto executable_path = utility::get_module_pathw(utility::get_executable());
+        if (executable_path && uevr::games::is_botn_executable_path(*executable_path)) {
+            SPDLOG_INFO("[BOTN] Selecting UE 4.27 stereo-device fallback for custom-version executable");
+            return nonstandard_create_stereo_device_hook_4_27();
+        }
+
         // Check for version 5.54.0.0
         if (check_file_version(0x50005, 0x40000)) {
             return nonstandard_create_stereo_device_hook_5_54();
