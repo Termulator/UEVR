@@ -516,6 +516,7 @@ compile-features = ["cxx_std_23"]
 compile-definitions = []
 link-libraries = [
     "shlwapi",
+    "delayimp",
     "d3d11",
     "d3d12",
     "d3dcompiler",

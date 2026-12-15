@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 
+#define GLM_ENABLE_EXPERIMENTAL
 #include <glm/gtx/intersect.hpp>
 #include <imgui_internal.h>
 

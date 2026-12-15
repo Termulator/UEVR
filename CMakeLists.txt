@@ -1992,6 +1992,7 @@ target_include_directories(uevr PUBLIC
 
 target_link_libraries(uevr PUBLIC
 	shlwapi
+	delayimp
 	d3d11
 	d3d12
 	d3dcompiler
