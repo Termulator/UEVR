@@ -35378,6 +35378,24 @@ bool ue58_dx11_validate_dedicated_ui_target(
     return true;
 }
 
+FRHITexture2D* ue58_dx11_get_owned_ui_rhi_texture(sdk::UTexture* texture) {
+    if (!is_ue58_dx11_dedicated_ui_backend() || texture == nullptr ||
+        !sdk::UTexture::update_render_resource_offset_texture2d(texture))
+    {
+        return nullptr;
+    }
+
+    auto* const resource = (sdk::FTextureRenderTargetResource*)texture->get_resource();
+    if (resource == nullptr ||
+        !sdk::FTexture::update_rhi_resource_offset_texture2d((sdk::FTexture*)resource))
+    {
+        return nullptr;
+    }
+
+    auto* const rhi_texture = resource->get_texture_rhi();
+    return rhi_texture != nullptr && !IsBadReadPtr(rhi_texture, sizeof(void*)) ? rhi_texture : nullptr;
+}
+
 bool ue58_dx11_route_slate_output_texture(
     safetyhook::Context& ctx,
     VRRenderTargetManager_Base* rtm,
@@ -43776,27 +43794,35 @@ void VRRenderTargetManager_Base::service_ue58_ui_initialization(uevr::ue58_ui::S
             ready_texture = reinterpret_cast<FRHITexture2D*>(validated->identity.rhi_texture);
         } else {
             // Unrecognized custom layouts retain their existing discovery path.
-            if (!sdk::UTexture::update_render_resource_offset_texture2d(owner.texture)) {
-                retry("UTexture resource offset is not ready");
-                return;
+            if (is_ue58_dx11_dedicated_ui_backend()) {
+                ready_texture = ue58_dx11_get_owned_ui_rhi_texture(owner.texture.get());
+                if (ready_texture == nullptr) {
+                    retry("UE5.8 DX11 TextureRHI field is not ready");
+                    return;
+                }
+            } else {
+                if (!sdk::UTexture::update_render_resource_offset_texture2d(owner.texture)) {
+                    retry("UTexture resource offset is not ready");
+                    return;
+                }
+                auto* resource = (sdk::FTextureRenderTargetResource*)owner.texture->get_resource();
+                if (resource == nullptr || !sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(resource)) {
+                    retry("render resource is not ready");
+                    return;
+                }
+                auto* render_target = resource->as_render_target();
+                if (render_target == nullptr) {
+                    retry("FRenderTarget is not ready");
+                    return;
+                }
+                sdk::FRenderTarget::update_offsets(render_target);
+                auto** texture = render_target->get_render_target_texture();
+                if (texture == nullptr || *texture == nullptr || IsBadReadPtr(*texture, sizeof(void*))) {
+                    retry("RHI texture is not ready");
+                    return;
+                }
+                ready_texture = *texture;
             }
-            auto* resource = (sdk::FTextureRenderTargetResource*)owner.texture->get_resource();
-            if (resource == nullptr || !sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(resource)) {
-                retry("render resource is not ready");
-                return;
-            }
-            auto* render_target = resource->as_render_target();
-            if (render_target == nullptr) {
-                retry("FRenderTarget is not ready");
-                return;
-            }
-            sdk::FRenderTarget::update_offsets(render_target);
-            auto** texture = render_target->get_render_target_texture();
-            if (texture == nullptr || *texture == nullptr || IsBadReadPtr(*texture, sizeof(void*))) {
-                retry("RHI texture is not ready");
-                return;
-            }
-            ready_texture = *texture;
         }
         if (ue58_ui_initialization.publish(ticket, uevr::ue58_ui::now_ms(), [&] {
                 if (dedicated_ui_width != ticket->width || dedicated_ui_height != ticket->height ||
@@ -44996,6 +45022,11 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                                 return false;
                             }
                             ready_texture = validated->rhi_texture;
+                        } else if (is_ue58_dx11_dedicated_ui_backend()) {
+                            ready_texture = ue58_dx11_get_owned_ui_rhi_texture(tgt.get());
+                            if (ready_texture == nullptr) {
+                                return false;
+                            }
                         } else {
                             if (!sdk::UTexture::update_render_resource_offset_texture2d(tgt)) {
                                 return false;
@@ -45037,11 +45068,23 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                                 width,
                                 height))
                         {
+                            D3D11_TEXTURE2D_DESC rejected_desc{};
+                            void* rejected_native{};
+                            const bool rejected_desc_readable = ue58_dx11_try_get_rhi_texture_desc(
+                                ready_texture, rejected_desc, &rejected_native);
                             SPDLOG_ERROR(
-                                "[UE5.8][DX11][SlateUI] Rejecting generation {} because its native UI texture failed validation [{}x{}]",
+                                "[UE5.8][DX11][SlateUI] Rejecting generation {} because its native UI texture failed validation: expected=[{}x{}] readable={} native={:x} actual=[{}x{}] format={} array={} samples={} bind_flags=0x{:x}",
                                 generation,
                                 width,
-                                height);
+                                height,
+                                rejected_desc_readable,
+                                (uintptr_t)rejected_native,
+                                rejected_desc.Width,
+                                rejected_desc.Height,
+                                (uint32_t)rejected_desc.Format,
+                                rejected_desc.ArraySize,
+                                rejected_desc.SampleDesc.Count,
+                                rejected_desc.BindFlags);
                             GameThreadWorker::get().enqueue([this, generation]() -> void {
                                 if (!this->is_dedicated_ui_generation_current(generation)) {
                                     return;
@@ -45337,7 +45380,19 @@ void VRRenderTargetManager_Base::ensure_dedicated_ui_target(uintptr_t command_li
                 5,
                 "[Stalker2][UE5.5][SlateUI] Dedicated UI UObject is alive but its exact render resource is not ready");
         } else
-        if (sdk::UTexture::update_render_resource_offset_texture2d(dedicated_ui_texture)) {
+        if (is_ue58_dx11_dedicated_ui_backend()) {
+            auto* const rhi_texture = ue58_dx11_get_owned_ui_rhi_texture(dedicated_ui_texture.get());
+            if (rhi_texture != nullptr) {
+                FRHITexture2D::set_vtable(*(void**)rhi_texture);
+                if (ue58_dx11_validate_dedicated_ui_target(
+                        this, rhi_texture, dedicated_ui_width, dedicated_ui_height))
+                {
+                    set_dedicated_ui_target(rhi_texture, dedicated_ui_width, dedicated_ui_height);
+                    get_fallback_ui_target_ref() = nullptr;
+                    return;
+                }
+            }
+        } else if (sdk::UTexture::update_render_resource_offset_texture2d(dedicated_ui_texture)) {
             if (auto* rsrc = (sdk::FTextureRenderTargetResource*)dedicated_ui_texture->get_resource(); rsrc != nullptr) {
                 const bool updated_vtable_offset = sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(rsrc);
                 auto* frt = updated_vtable_offset ? rsrc->as_render_target() : nullptr;
