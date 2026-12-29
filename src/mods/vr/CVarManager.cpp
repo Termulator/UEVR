@@ -34,6 +34,51 @@ constexpr std::string_view cvars_data_txt_name = "cvars_data.txt";
 constexpr std::string_view user_script_txt_name = "user_script.txt";
 
 namespace {
+// Runs UEngine::exec behind SEH. The first call makes UESDK scan the game image for the
+// Exec function; on some games that scan follows a bogus pointer into a wide-string read
+// and takes the whole process down (e.g. BOTN / SexyGame-Win64-Shipping, read AV in a
+// wcslen-style loop right after "[UEngine] Searching for UEngine::Exec function...").
+// Nothing is written by that scan, so swallowing the fault is safe.
+bool safe_engine_exec(sdk::UEngine* engine, const std::wstring& command, bool* faulted = nullptr) {
+    if (faulted != nullptr) { *faulted = false; }
+    __try {
+        return engine->try_exec(command);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (faulted != nullptr) { *faulted = true; }
+        return false;
+    }
+}
+
+bool execute_console_manager_command(std::string_view line) {
+    const auto split = line.find_first_of(" \t=");
+    if (split == std::string_view::npos || split == 0) { return false; }
+
+    const auto name = line.substr(0, split);
+    auto value = line.substr(split);
+    const auto first_value_char = value.find_first_not_of(" \t=");
+    if (first_value_char == std::string_view::npos) { return false; }
+    value.remove_prefix(first_value_char);
+
+    auto* const console_manager = sdk::FConsoleManager::get();
+    if (console_manager == nullptr) { return false; }
+
+    const auto wide_name = utility::widen(std::string{name});
+    auto* const object = console_manager->find(wide_name);
+    if (object == nullptr) { return false; }
+
+    const auto wide_value = utility::widen(std::string{value});
+    if (auto* const command = object->AsCommand(); command != nullptr) {
+        return command->Execute(wide_value);
+    }
+
+    const auto variable = reinterpret_cast<sdk::IConsoleVariable*>(object);
+    return variable->Set(wide_value.c_str());
+}
+
+bool g_console_exec_disabled{false};
+}
+
+namespace {
 uevr::cvar_existing_priority::Memory existing_priority_memory() {
     return {nullptr,
         [](void*, uintptr_t address, void* out, size_t size) {
@@ -1346,8 +1391,13 @@ void CVarManager::display_console() {
                         std::string entire_command_str{entire_command.data()};
                         GameThreadWorker::get().enqueue([entire_command_str]() {
                             auto engine = sdk::UGameEngine::get();
-                            if (engine != nullptr) {
-                                engine->exec(utility::widen(entire_command_str).data());
+                            if (engine != nullptr && !g_console_exec_disabled) {
+                                const auto wide_command = utility::widen(entire_command_str);
+
+                                if (!safe_engine_exec(engine, wide_command)) {
+                                    spdlog::error("[CVarManager] UEngine::exec faulted; disabling console exec for this session");
+                                    g_console_exec_disabled = true;
+                                }
                             }
                         });
                     }
@@ -2106,9 +2156,31 @@ void CVarManager::execute_console_script(sdk::UGameEngine* engine, const std::st
         }
 
         spdlog::debug("[execute_console_script] Attempting to execute \"{}\"", line);
+        if (g_console_exec_disabled) {
+            continue;
+        }
+
         CVarManager::record_global_command(line, "console_script");
-        engine->exec(utility::widen(line));
+
+        const auto wide_line = utility::widen(line);
+
+        bool exec_faulted = false;
+        if (!safe_engine_exec(engine, wide_line, &exec_faulted)) {
+            if (!exec_faulted && execute_console_manager_command(line)) {
+                spdlog::info("[execute_console_script] UEngine::Exec unavailable; routed \"{}\" through FConsoleManager", line);
+                continue;
+            }
+
+            if (exec_faulted) {
+                spdlog::error("[execute_console_script] UEngine::exec faulted on \"{}\"; "
+                              "disabling console script execution for this session", line);
+                g_console_exec_disabled = true;
+            } else {
+                spdlog::warn("[execute_console_script] Could not execute \"{}\": no UEngine::Exec function or console-manager entry", line);
+            }
+        }
     }
 
     spdlog::debug("[execute_console_script] done");
 }
+

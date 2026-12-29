@@ -1448,6 +1448,10 @@ void test_ue58_owned_ui_resource() {
 void test_ue58_slate_ui_capability() {
     using namespace uevr::vr_compatibility;
 
+    expect(is_validated_ue58_slate_source_version(0x00050008, uint32_t(unknown_engine_patch) << 16),
+        "UE5.8 with an unknown hotfix number may enter the runtime-proven Slate route");
+    expect(!is_validated_ue58_slate_source_version(0x00050007, uint32_t(unknown_engine_patch) << 16),
+        "an unknown hotfix number does not admit other engine versions");
     expect(is_validated_ue58_slate_source_version(0x00050008, 0x00000000),
         "UE5.8.0 must be eligible for validated Slate capability routing");
     expect(is_validated_ue58_slate_source_version(0x00050008, 0x00010000),
@@ -1459,8 +1463,9 @@ void test_ue58_slate_ui_capability() {
     expect(is_validated_ue58_slate_source_version(0x00050008, 0x00040000),
         "source-reviewed UE5.8.4 must retain validated Slate capability routing");
     for (uint32_t revision : {0u, 1u, 0xffffu}) {
-        for (uint32_t patch : {0u, 1u, 2u, 3u, 4u, 5u, 0xffffu}) {
-            expect(is_validated_ue58_slate_source_version(0x00050008, (patch << 16) | revision) == (patch <= 4),
+        for (uint32_t patch : {0u, 1u, 2u, 3u, 4u, 5u, 0xfffeu, uint32_t(unknown_engine_patch)}) {
+            expect(is_validated_ue58_slate_source_version(0x00050008, (patch << 16) | revision) ==
+                    (patch <= 4 || patch == unknown_engine_patch),
                 "the build revision must not exclude reviewed patches or admit unreviewed UE5.8 patches");
         }
     }

@@ -8,6 +8,8 @@
 #include <asmjit/asmjit.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdio>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -141,6 +143,7 @@
 #include "KtjLHookContracts.hpp"
 #include "KtjLRendererEntry.hpp"
 #include "SWZeroCompanyBinary.hpp"
+#include "FromAnotherWorldRHI.hpp"
 #include "utility/HiFiRushHookMemory.hpp"
 #include "utility/BoundedTextureDiagnostics.hpp"
 
@@ -178,6 +181,9 @@
 #include "UE58OwnedUITexture.hpp"
 
 #include <tracy/Tracy.hpp>
+
+// Defined in runtimes/OpenXR.cpp. profile_overrides.txt: pose_diagnostics=on enables the [PoseDiag] statistics.
+extern std::atomic<bool> g_uevr_pose_diagnostics;
 
 //#define FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
 
@@ -252,6 +258,19 @@ bool swgr_write_bink_packet(uintptr_t address, const uevr::swgr_bink::Packet& pa
 bool swgr_retain_native_guarded(ID3D12Resource* resource, ID3D12Resource** out) {
     __try { return resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(out))) && *out; }
     __except (EXCEPTION_EXECUTE_HANDLER) { *out = nullptr; return false; }
+}
+
+// Runs a callable under SEH. Used for the extra "duplicate the engine's texture-create call" work in
+// PreTextureHook: if that duplicate call faults inside the engine or the D3D runtime (a signature we guessed
+// wrong for this game), the process must not die. The engine's own original call still runs afterwards.
+template <typename F>
+bool uevr_call_with_seh_guard(F&& fn) {
+    __try {
+        fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 struct SwgrNativeTexture {
@@ -2607,6 +2626,52 @@ bool sw_zero_company_ue56_is_current_game() {
             *exe_path,
             detected_version,
             file_version.dwFileVersionMS);
+    }();
+
+    return result;
+}
+
+bool fipetopia_is_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+
+        if (!exe_path) {
+            return false;
+        }
+
+        auto lowered = *exe_path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+
+        return lowered.ends_with(L"\\fipetopia.exe") ||
+               lowered.ends_with(L"/fipetopia.exe") ||
+               lowered.ends_with(L"\\fipetopia-win64-shipping.exe") ||
+               lowered.ends_with(L"/fipetopia-win64-shipping.exe") ||
+               lowered == L"fipetopia.exe";
+    }();
+
+    return result;
+}
+
+bool pdps_is_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+
+        if (!exe_path) {
+            return false;
+        }
+
+        auto lowered = *exe_path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+
+        return lowered.ends_with(L"\\pdps.exe") ||
+               lowered.ends_with(L"/pdps.exe") ||
+               lowered.ends_with(L"\\pdps-win64-shipping.exe") ||
+               lowered.ends_with(L"/pdps-win64-shipping.exe") ||
+               lowered == L"pdps.exe";
     }();
 
     return result;
@@ -6302,6 +6367,117 @@ bool goweday_try_get_native_resource(FRHITexture2D* texture, ID3D12Resource** ou
     return true;
 }
 
+bool from_another_world_ue56_is_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && uevr::from_another_world::is_executable_path(*exe_path);
+    }();
+
+    return result;
+}
+
+uevr::from_another_world::Memory from_another_world_process_memory() {
+    return {nullptr, [](void*, uintptr_t address, void* out, size_t size) {
+        SIZE_T bytes_read{};
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), out, size, &bytes_read) != FALSE &&
+               bytes_read == size;
+    }};
+}
+
+// From Another World (UE 5.6.1-44394996): FRHITexture vtable slot 5 is a null stub and the
+// real accessor is slot 7, whose fast path is [[this+0x178]+0x20]. The accessor bytes are
+// verified before the two offsets are trusted, and no game code is executed.
+bool from_another_world_try_get_native_resource(
+    FRHITexture2D* texture,
+    const char* source,
+    ID3D12Resource** out_native,
+    D3D12_RESOURCE_DESC* out_desc)
+{
+    if (out_native != nullptr) {
+        *out_native = nullptr;
+    }
+
+    if (out_desc != nullptr) {
+        *out_desc = {};
+    }
+
+    if (!from_another_world_ue56_is_current_game() || !is_ue_5_6_dx12_backend() || texture == nullptr) {
+        return false;
+    }
+
+    const auto memory = from_another_world_process_memory();
+    const auto address = uevr::from_another_world::native_resource_address(memory, reinterpret_cast<uintptr_t>(texture));
+
+    if (address == 0) {
+        SPDLOG_INFO_EVERY_N_SEC(2,
+            "[FromAnotherWorld][UE5.6.1][RT] {} candidate has no validated native resource yet (unknown build or target not ready): tex={:x}",
+            source != nullptr ? source : "<unknown>", reinterpret_cast<uintptr_t>(texture));
+        return false;
+    }
+
+    // The native object must be a real D3D12 COM object: its vtable has to live in D3D12Core.dll or d3d12.dll.
+    uintptr_t native_vtable{};
+    const auto native_module = memory.read_value(address, native_vtable) && native_vtable != 0
+        ? utility::get_module_within(reinterpret_cast<void*>(native_vtable)).value_or(nullptr)
+        : nullptr;
+
+    if (native_module == nullptr ||
+        (native_module != GetModuleHandleW(L"D3D12Core.dll") && native_module != GetModuleHandleW(L"d3d12.dll")))
+    {
+        SPDLOG_WARNING_EVERY_N_SEC(2,
+            "[FromAnotherWorld][UE5.6.1][RT] Rejected native resource {:x}: its vtable {:x} is not inside D3D12Core.dll/d3d12.dll",
+            address, native_vtable);
+        return false;
+    }
+
+    auto* native = reinterpret_cast<ID3D12Resource*>(address);
+    D3D12_RESOURCE_DESC desc{};
+    ID3D12Device4* raw_device{};
+
+    if (!is_probable_d3d_native_resource(native) ||
+        !get_d3d12_resource_desc_guarded(native, desc) ||
+        !get_d3d12_resource_device_guarded(native, &raw_device))
+    {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12Device4> device;
+    device.Attach(raw_device);
+
+    const auto& hook = g_framework->get_d3d12_hook();
+    if (hook == nullptr || hook->get_device() == nullptr || device.Get() != hook->get_device() ||
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 || desc.Width > 65536 ||
+        desc.Height == 0 || desc.Height > 65536 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != 1 || desc.Format == DXGI_FORMAT_UNKNOWN ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)
+    {
+        SPDLOG_WARNING_EVERY_N_SEC(2,
+            "[FromAnotherWorld][UE5.6.1][RT] Rejected {} resource: native={:x} size={}x{} dim={} array={} mips={} samples={} fmt={} flags=0x{:x}",
+            source != nullptr ? source : "<unknown>", address, desc.Width, desc.Height,
+            static_cast<uint32_t>(desc.Dimension), desc.DepthOrArraySize, desc.MipLevels, desc.SampleDesc.Count,
+            static_cast<uint32_t>(desc.Format), static_cast<uint32_t>(desc.Flags));
+        return false;
+    }
+
+    SPDLOG_INFO_ONCE(
+        "[FromAnotherWorld][UE5.6.1][RT] Validated scene target via [[tex+0x178]+0x20]: tex={:x} native={:x} [{}x{} fmt={}]",
+        reinterpret_cast<uintptr_t>(texture), address, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));
+
+    if (out_native != nullptr) {
+        *out_native = native;
+    }
+
+    if (out_desc != nullptr) {
+        *out_desc = desc;
+    }
+
+    return true;
+}
+
+bool ue55_dx12_try_get_native_resource_direct(FRHITexture2D* texture, const char* source, ID3D12Resource** out_native, D3D12_RESOURCE_DESC* out_desc, bool read_only_probe);
+bool generic_viewport_fallback_active();
+
 bool ue56_dx12_try_get_native_resource(FRHITexture2D* texture, const char* source, ID3D12Resource** out_native = nullptr, D3D12_RESOURCE_DESC* out_desc = nullptr) {
     if (goweday_ue561_dx12_runtime()) {
         return goweday_try_get_native_resource(texture, out_native, out_desc);
@@ -6316,6 +6492,17 @@ bool ue56_dx12_try_get_native_resource(FRHITexture2D* texture, const char* sourc
 
     if (!is_ue_5_6_dx12_backend()) {
         return true;
+    }
+
+    // Generic fallback for UE5.6 games without a profile whose normal texture hooks never produced a
+    // scene target: resolve the viewport candidate with the read-only getter interpretation (never
+    // calls into the game). Only viewport candidates, only after the grace period / explicit opt-in.
+    if (source != nullptr &&
+        (std::string_view{source} == "UGameViewportClient::Draw viewport" ||
+         std::string_view{source} == "FSceneViewFamily::RenderTarget") &&
+        generic_viewport_fallback_active())
+    {
+        return ue55_dx12_try_get_native_resource_direct(texture, source, out_native, out_desc, true);
     }
 
     if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
@@ -6675,6 +6862,26 @@ ThreadWorker<void>& get_nascar25_ui_resource_worker() {
     return worker;
 }
 
+bool supports_ue55_dedicated_ui_target_builtin();
+bool supports_ue55_dedicated_ui_target_for_current_game();
+
+// Dedicated UI resource queue for games that opt into the Slate output redirect through
+// profile_overrides.txt (slate_output_redirect=true) and whose view-extension discovery never completes,
+// so PreRenderViewFamily_RenderThread is never hooked and the general RenderThreadWorker is never pumped.
+// DrawWindow is a render-thread callback that does not depend on that discovery, so the Slate hook pumps
+// this queue (only this queue) after Slate finishes, the same way the UE5.8 UI queue is serviced.
+ThreadWorker<void>& get_generic_slate_ui_resource_worker() {
+    static ThreadWorker<void> worker{};
+    return worker;
+}
+
+bool should_use_generic_slate_ui_resource_worker() {
+    return g_framework != nullptr && g_framework->is_dx12() &&
+        !supports_ue55_dedicated_ui_target_builtin() &&
+        supports_ue55_dedicated_ui_target_for_current_game() &&
+        g_hook != nullptr && !g_hook->has_seen_prerender_viewfamily();
+}
+
 ThreadWorker<void>& get_dedicated_ui_resource_worker() {
     if (swgr_ue574_dx12_runtime()) { return get_swgr_ui_resource_worker(); }
     // Keep this queue independent of Native Fix and generic PreRender discovery,
@@ -6685,6 +6892,10 @@ ThreadWorker<void>& get_dedicated_ui_resource_worker() {
 
     if (should_use_ue58_slate_ui_resource_worker()) {
         return get_ue58_slate_ui_resource_worker();
+    }
+
+    if (should_use_generic_slate_ui_resource_worker()) {
+        return get_generic_slate_ui_resource_worker();
     }
 
     return RenderThreadWorker::get();
@@ -6826,10 +7037,17 @@ struct StupidNeverDiesSlateScope {
 };
 thread_local StupidNeverDiesSlateScope g_stupid_never_dies_slate_scope{};
 
-bool supports_ue55_dedicated_ui_target_for_current_game() {
+bool supports_ue55_dedicated_ui_target_builtin() {
     // Halloween uses the same RegisterExternalTexture ABI, but its UE5.7
     // input structure is parsed separately before the legacy Slate path.
     if (halloween_ue574_dx12_runtime()) { return true; }
+    // [PDPS] UE5.7 D3D12 title whose HUD is drawn into the scene target (left eye only,
+    // enlarged and clipped). Allow the same RegisterExternalTexture routing used for
+    // Fipetopia/Halloween. The hook still validates the SlateOutputTexture name argument and
+    // callsite, and preserves the original routing if either fails.
+    if (pdps_is_current_game() && g_framework != nullptr && g_framework->is_dx12() && is_ue_5_7_or_newer()) {
+        return true;
+    }
     // These UE5.5/5.6 titles expose a valid Slate UI texture but route Slate to
     // the wrong target, leaving the HUD clipped in the upper-left/left-eye path.
     // Keep this allowlisted and DX12-only until more games validate it.
@@ -6847,11 +7065,600 @@ bool supports_ue55_dedicated_ui_target_for_current_game() {
             everwind_is_current_game() ||
             pokemon_emerald_is_current_game() ||
             sw_zero_company_ue56_is_current_game() ||
+            from_another_world_ue56_is_current_game() ||
             bodycam_ue554_is_current_game() ||
+            fipetopia_is_current_game() ||
             is_deadzone_ue56_executable()) &&
         g_framework != nullptr &&
         g_framework->is_dx12() &&
         !is_ue_5_7_or_newer();
+}
+
+// Optional per-game opt-in/out file: <persistent dir>\profile_overrides.txt
+// key=value lines, '#' comments. Read once. Supported keys:
+//   slate_output_redirect = true|false   force the Slate output redirect on/off for this game
+//   viewport_adoption     = true|false   force FSceneViewport render target adoption on/off (UE5.5/5.6)
+//   scene_target_fallback = auto|off     generic UE5.7 scene target recovery (default auto)
+// Overrides never bypass the validation done by the hooks themselves.
+void install_crash_logger();
+
+struct ProfileOverrides {
+    std::optional<bool> slate_output_redirect{};
+    std::optional<bool> viewport_adoption{};
+    bool scene_target_fallback_off{false};
+    bool rt_diagnostics{false};
+    bool stereo_draw_fallback_off{false};
+    bool stereo_draw_fallback_force{false};
+    bool pre_texture_ui_replay_off{false};
+    bool crash_logger{false};
+    std::optional<bool> persistent_ui_outer{};
+    bool pose_diagnostics{false};
+};
+
+const ProfileOverrides& profile_overrides() {
+    static const ProfileOverrides result = []() {
+        ProfileOverrides overrides{};
+
+        try {
+            const auto path = Framework::get_persistent_dir("profile_overrides.txt");
+            std::ifstream file(path);
+
+            if (!file.is_open()) {
+                return overrides;
+            }
+
+            const auto trim = [](std::string text) {
+                const auto first = text.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos) {
+                    return std::string{};
+                }
+                const auto last = text.find_last_not_of(" \t\r\n");
+                return text.substr(first, last - first + 1);
+            };
+            const auto lower = [](std::string text) {
+                std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+                    return (char)std::tolower(ch);
+                });
+                return text;
+            };
+            const auto parse_bool = [](const std::string& value) -> std::optional<bool> {
+                if (value == "true" || value == "1" || value == "on" || value == "yes") {
+                    return true;
+                }
+                if (value == "false" || value == "0" || value == "off" || value == "no") {
+                    return false;
+                }
+                return std::nullopt;
+            };
+
+            std::string line;
+            while (std::getline(file, line)) {
+                line = trim(line);
+                if (line.empty() || line[0] == '#') {
+                    continue;
+                }
+
+                const auto eq = line.find('=');
+                if (eq == std::string::npos) {
+                    continue;
+                }
+
+                const auto key = lower(trim(line.substr(0, eq)));
+                const auto value = lower(trim(line.substr(eq + 1)));
+
+                if (key == "slate_output_redirect") {
+                    overrides.slate_output_redirect = parse_bool(value);
+                } else if (key == "viewport_adoption") {
+                    overrides.viewport_adoption = parse_bool(value);
+                } else if (key == "pose_diagnostics") {
+                    overrides.pose_diagnostics = (value == "on" || value == "true" || value == "1" || value == "yes");
+                } else if (key == "persistent_ui_outer") {
+                    // on: create the dedicated UI render target under the persistent GameInstance (travel-safe)
+                    // off: keep it under the world (old behavior)   auto (default): built-in per-game decision
+                    if (value == "on" || value == "true" || value == "1" || value == "yes") {
+                        overrides.persistent_ui_outer = true;
+                    } else if (value == "off" || value == "false" || value == "0" || value == "no") {
+                        overrides.persistent_ui_outer = false;
+                    }
+                } else if (key == "crash_logger") {
+                    // on | off (default off): log fatal-class exceptions to crash_log.txt in the game's folder
+                    overrides.crash_logger = (value == "on" || value == "true" || value == "1" || value == "yes");
+                } else if (key == "pre_texture_ui_replay") {
+                    // auto (default) | off : the duplicate texture-create call used to make the dedicated UI texture
+                    overrides.pre_texture_ui_replay_off = (value == "off" || value == "false" || value == "0" || value == "no");
+                } else if (key == "stereo_draw_fallback") {
+                    // auto (default) | off | force
+                    overrides.stereo_draw_fallback_off = (value == "off" || value == "false" || value == "0" || value == "no");
+                    overrides.stereo_draw_fallback_force = (value == "force" || value == "on" || value == "true" || value == "1" || value == "yes");
+                } else if (key == "rt_diagnostics") {
+                    overrides.rt_diagnostics = parse_bool(value) == std::optional<bool>{true};
+                } else if (key == "scene_target_fallback") {
+                    overrides.scene_target_fallback_off = parse_bool(value) == std::optional<bool>{false};
+                } else {
+                    SPDLOG_WARN("[ProfileOverrides] Ignoring unknown key '{}'", key);
+                }
+            }
+
+            if (overrides.crash_logger) {
+                install_crash_logger();
+            }
+
+            if (overrides.pose_diagnostics) {
+                g_uevr_pose_diagnostics.store(true, std::memory_order_relaxed);
+                SPDLOG_INFO("[ProfileOverrides] pose_diagnostics=on: [PoseDiag] statistics every 5 s");
+            }
+
+            if (overrides.persistent_ui_outer.has_value()) {
+                SPDLOG_INFO("[ProfileOverrides] persistent_ui_outer={}", *overrides.persistent_ui_outer ? "on" : "off");
+            }
+
+            SPDLOG_INFO("[ProfileOverrides] Loaded {}: crash_logger={} pre_texture_ui_replay={} stereo_draw_fallback={} rt_diagnostics={} slate_output_redirect={} viewport_adoption={} scene_target_fallback={}",
+                path.string(),
+                overrides.crash_logger ? "on" : "off",
+                overrides.pre_texture_ui_replay_off ? "off" : "auto",
+                overrides.stereo_draw_fallback_force ? "force" : (overrides.stereo_draw_fallback_off ? "off" : "auto"),
+                overrides.rt_diagnostics ? "true" : "false",
+                overrides.slate_output_redirect ? (*overrides.slate_output_redirect ? "true" : "false") : "unset",
+                overrides.viewport_adoption ? (*overrides.viewport_adoption ? "true" : "false") : "unset",
+                overrides.scene_target_fallback_off ? "off" : "auto");
+        } catch (...) {
+        }
+
+        return overrides;
+    }();
+
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Crash logger (profile_overrides.txt: crash_logger=on). A vectored exception handler that records
+// fatal-class exceptions (access violation, stack overflow, illegal instruction, heap corruption, ...) with
+// the faulting module+offset, registers, and a heuristic call stack, so a crash like "game dies when I press
+// Start" names its own cause. It writes with raw Win32 file calls (no spdlog, no heap allocation, no locks the
+// crashing thread could be holding) to crash_log.txt in the game's UEVR folder. It never handles the exception:
+// it always returns EXCEPTION_CONTINUE_SEARCH. First-chance exceptions that the code handles itself (emulation,
+// SEH guards) are logged too, as one short line each, so the LAST lines before the process dies are the fatal one.
+// ---------------------------------------------------------------------------------------------------------
+HANDLE g_crash_log_file{INVALID_HANDLE_VALUE};
+std::atomic<int> g_crash_log_lines{0};
+std::atomic<int> g_crash_detail_blocks{0};
+std::atomic<ULONGLONG> g_crash_last_exception_tick{0};
+constexpr int k_crash_log_max_lines = 4000;
+constexpr int k_crash_seen_slots = 128;
+uintptr_t g_crash_seen_address[k_crash_seen_slots]{};
+uint32_t g_crash_seen_code[k_crash_seen_slots]{};
+uint8_t g_crash_seen_count[k_crash_seen_slots]{};
+std::atomic<int> g_crash_seen_used{0};
+
+void crash_log_write(const char* text) {
+    if (g_crash_log_file == INVALID_HANDLE_VALUE || text == nullptr) {
+        return;
+    }
+
+    if (g_crash_log_lines.fetch_add(1) >= k_crash_log_max_lines) {
+        return;
+    }
+
+    DWORD written = 0;
+    WriteFile(g_crash_log_file, text, (DWORD)std::strlen(text), &written, nullptr);
+    FlushFileBuffers(g_crash_log_file);
+}
+
+bool crash_log_readable(uintptr_t address, size_t size) {
+    if (address == 0) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+
+    if (VirtualQuery((const void*)address, &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+
+    const auto region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return address + size <= region_end;
+}
+
+// "Module.dll+0xRVA" for an address, or "0xADDR (no module)".
+void crash_log_describe(uintptr_t address, char* out, size_t capacity) {
+    HMODULE module{};
+
+    if (address != 0 &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)address, &module) && module != nullptr)
+    {
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(module, path, MAX_PATH);
+        const wchar_t* name = path;
+
+        for (const wchar_t* p = path; *p != 0; ++p) {
+            if (*p == L'\\' || *p == L'/') {
+                name = p + 1;
+            }
+        }
+
+        char narrow[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, (int)sizeof(narrow) - 1, nullptr, nullptr);
+        std::snprintf(out, capacity, "%s+0x%llx", narrow, (unsigned long long)(address - (uintptr_t)module));
+        return;
+    }
+
+    std::snprintf(out, capacity, "0x%llx (no module)", (unsigned long long)address);
+}
+
+bool crash_log_is_interesting(DWORD code) {
+    switch (code) {
+    case 0xC0000005: // access violation
+    case 0xC0000006: // in-page error
+    case 0xC00000FD: // stack overflow
+    case 0xC000001D: // illegal instruction
+    case 0xC0000096: // privileged instruction
+    case 0xC0000094: // integer divide by zero
+    case 0xC0000025: // non-continuable exception
+    case 0xC0000374: // heap corruption
+    case 0xC0000409: // stack buffer overrun / fail fast
+    case 0xC0000420: // assertion failure
+    case 0x00000001: // UE FPlatformMisc::RaiseException(1) used by check()/crash paths
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Heuristic: does this value look like the return address of a CALL instruction in executable memory?
+bool crash_log_looks_like_return_address(uintptr_t a) {
+    if (!crash_log_readable(a - 8, 8)) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+
+    if (VirtualQuery((const void*)a, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+    {
+        return false;
+    }
+
+    const auto* b = (const uint8_t*)a;
+
+    return b[-5] == 0xE8 ||                                  // call rel32
+           (b[-6] == 0xFF && b[-5] == 0x15) ||               // call [rip+disp32]
+           (b[-2] == 0xFF && (b[-1] & 0xF8) == 0xD0) ||      // call reg
+           (b[-3] == 0xFF && (b[-2] & 0xF8) == 0x50) ||      // call [reg+disp8]
+           (b[-6] == 0xFF && (b[-5] & 0xF8) == 0x90);        // call [reg+disp32]
+}
+
+LONG CALLBACK crash_logger_veh(PEXCEPTION_POINTERS info) {
+    thread_local bool in_handler = false;
+
+    if (in_handler || info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const auto* rec = info->ExceptionRecord;
+    const auto* ctx = info->ContextRecord;
+
+    if (!crash_log_is_interesting(rec->ExceptionCode)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    in_handler = true;
+
+    const auto address = (uintptr_t)rec->ExceptionAddress;
+    const auto now_tick = GetTickCount64();
+
+    // Per (code, address) occurrence count, used to give full detail to the first few and to isolated events.
+    int slot = -1;
+    const int used = g_crash_seen_used.load();
+
+    for (int i = 0; i < used && i < k_crash_seen_slots; ++i) {
+        if (g_crash_seen_address[i] == address && g_crash_seen_code[i] == rec->ExceptionCode) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        const int idx = g_crash_seen_used.fetch_add(1);
+
+        if (idx < k_crash_seen_slots) {
+            g_crash_seen_address[idx] = address;
+            g_crash_seen_code[idx] = rec->ExceptionCode;
+            g_crash_seen_count[idx] = 0;
+            slot = idx;
+        }
+    }
+
+    const int occurrence = slot >= 0 ? (int)g_crash_seen_count[slot] : 99;
+
+    if (slot >= 0 && g_crash_seen_count[slot] < 250) {
+        ++g_crash_seen_count[slot];
+    }
+
+    // Harmless probes (IsBadReadPtr style) raise the same exception at the same address thousands of times.
+    // After the 3rd occurrence of a (code, address) pair stay silent, except for a short note at the 16th, 64th
+    // and 250th, so they cannot use up the log budget before the fatal exception happens.
+    if (slot >= 0 && occurrence >= 3) {
+        const int count = occurrence + 1;
+
+        if (count != 16 && count != 64 && count != 250) {
+            in_handler = false;
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
+
+    const auto last_tick = g_crash_last_exception_tick.exchange(now_tick);
+    const bool isolated = last_tick == 0 || now_tick - last_tick > 1000;
+    const bool detailed = (occurrence < 3 || isolated) && g_crash_detail_blocks.fetch_add(1) < 120;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    char where[256]{};
+    crash_log_describe(address, where, sizeof(where));
+
+    char line[512]{};
+    const char* access = "";
+    char access_buf[128]{};
+
+    if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2) {
+        const char* kind = rec->ExceptionInformation[0] == 0 ? "read" : (rec->ExceptionInformation[0] == 1 ? "write" : "execute(DEP)");
+        std::snprintf(access_buf, sizeof(access_buf), " %s of 0x%llx", kind, (unsigned long long)rec->ExceptionInformation[1]);
+        access = access_buf;
+    }
+
+    std::snprintf(line, sizeof(line),
+        "[%04d-%02d-%02d %02d:%02d:%02d.%03d] [CrashLog] code=0x%08lX%s at %s tid=%lu occurrence=%d%s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        (unsigned long)rec->ExceptionCode, access, where, (unsigned long)GetCurrentThreadId(), occurrence + 1,
+        detailed ? "" : " (summary only)");
+    crash_log_write(line);
+
+    if (detailed) {
+        std::snprintf(line, sizeof(line),
+            "[CrashLog]   rip=%llx rsp=%llx rax=%llx rcx=%llx rdx=%llx r8=%llx r9=%llx rbx=%llx rsi=%llx rdi=%llx\r\n",
+            (unsigned long long)ctx->Rip, (unsigned long long)ctx->Rsp, (unsigned long long)ctx->Rax,
+            (unsigned long long)ctx->Rcx, (unsigned long long)ctx->Rdx, (unsigned long long)ctx->R8,
+            (unsigned long long)ctx->R9, (unsigned long long)ctx->Rbx, (unsigned long long)ctx->Rsi,
+            (unsigned long long)ctx->Rdi);
+        crash_log_write(line);
+
+        // Heuristic call stack: scan up to 1024 qwords above RSP for values that look like return addresses.
+        const auto rsp = (uintptr_t)ctx->Rsp;
+        int found = 0;
+
+        for (size_t i = 0; i < 1024 && found < 18; ++i) {
+            const auto slot_address = rsp + i * sizeof(uintptr_t);
+
+            if (!crash_log_readable(slot_address, sizeof(uintptr_t))) {
+                break;
+            }
+
+            const auto value = *(const uintptr_t*)slot_address;
+
+            if (value < 0x10000 || !crash_log_looks_like_return_address(value)) {
+                continue;
+            }
+
+            char frame[256]{};
+            crash_log_describe(value, frame, sizeof(frame));
+            std::snprintf(line, sizeof(line), "[CrashLog]   stack[rsp+0x%zx] -> %s\r\n", i * sizeof(uintptr_t), frame);
+            crash_log_write(line);
+            ++found;
+        }
+
+        // The faulting instruction bytes, to cross-check against a disassembler.
+        if (crash_log_readable(address, 16)) {
+            const auto* bytes = (const uint8_t*)address;
+            std::snprintf(line, sizeof(line),
+                "[CrashLog]   bytes@rip: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]);
+            crash_log_write(line);
+        }
+    }
+
+    in_handler = false;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void install_crash_logger() {
+    static std::atomic<bool> installed{false};
+
+    if (installed.exchange(true)) {
+        return;
+    }
+
+    try {
+        const auto path = Framework::get_persistent_dir("crash_log.txt").wstring();
+        g_crash_log_file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    } catch (...) {
+        g_crash_log_file = INVALID_HANDLE_VALUE;
+    }
+
+    if (g_crash_log_file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char header[256]{};
+    std::snprintf(header, sizeof(header),
+        "\r\n===== [CrashLog] session started %04d-%02d-%02d %02d:%02d:%02d (pid %lu). The LAST lines before the process dies are the fatal one. =====\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, (unsigned long)GetCurrentProcessId());
+    crash_log_write(header);
+
+    // FirstHandler = 0: run after the handlers that may recover from the exception themselves.
+    AddVectoredExceptionHandler(0, crash_logger_veh);
+}
+
+// True for every game that already has its own built-in profile. The generic fallbacks below
+// never run for these, so working profiles keep behaving exactly as before.
+bool is_known_profile_game() {
+    return supports_ue55_dedicated_ui_target_builtin() ||
+        goweday_ue561_dx12_runtime() ||
+        subnautica2_beta_dx12_runtime() ||
+        dead_island_2_ue425_is_current_game() ||
+        pdps_is_current_game() ||
+        fipetopia_is_current_game();
+}
+
+bool scene_target_fallback_enabled() {
+    return !profile_overrides().scene_target_fallback_off;
+}
+
+// True when the stock UGameViewportClient::Draw hook is installed but has never been reached for
+// a grace period (games with their own viewport client class). The per-frame HMD pose update and
+// the stereo enable latch both live inside that hook, so without a fallback tracking never updates
+// and stereo stays disabled. Shared by IsStereoEnabled and CalculateStereoViewOffset so they agree.
+bool evaluate_draw_hook_unreachable(bool hook_installed, bool draw_observed, bool observation_required) {
+    if (!hook_installed || draw_observed || observation_required) {
+        return false;
+    }
+
+    const auto& overrides = profile_overrides();
+
+    if (overrides.stereo_draw_fallback_off) {
+        return false;
+    }
+
+    static std::atomic<int64_t> wait_start_ms{0};
+    const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t expected_start = 0;
+    wait_start_ms.compare_exchange_strong(expected_start, now_ms);
+    const auto waited_ms = now_ms - wait_start_ms.load();
+
+    if (overrides.stereo_draw_fallback_force || waited_ms > 8000) {
+        SPDLOG_WARN_ONCE(
+            "[StereoFallback] UGameViewportClient::Draw hook is installed but was never observed ({} ms); "
+            "using the HMD-state fallback so the engine can reallocate the viewport for VR and poses keep updating",
+            waited_ms);
+        return true;
+    }
+
+    return false;
+}
+
+// Generic last-resort scene target adoption for UE5.5/5.6 D3D12 games that have no profile and whose
+// normal texture hooks never produced a scene target. Active after a grace period, or immediately when
+// the override file says viewport_adoption=true; never when it says false. Adoption itself is still gated
+// by the exact VR-extent check, so only the engine-allocated VR-sized viewport target can be adopted.
+// The "duplicate the engine's texture-create call" work in PreTextureHook (it builds the dedicated UI
+// texture) is only safe when our guess of the callee signature is right. A wrong guess faults inside the
+// D3D runtime, which handles its own exceptions and fails fast, so SEH cannot catch it. Two protections:
+//   - profile_overrides.txt: pre_texture_ui_replay=off skips it for a game.
+//   - a crash marker file: written before the call and removed right after it returns. If the process
+//     dies in between, the next run sees the marker and skips the duplicate instead of crashing again.
+// rt_diagnostics only: the hidden return slot (original RCX) of the "weird form" E8 texture-create call, so the
+// post-texture hook can show what the engine actually wrote there.
+std::atomic<uintptr_t> g_diag_weird_e8_slot{0};
+
+void rtdiag_hex_dump(const char* label, uintptr_t address, size_t length) {
+    if (address == 0 || IsBadReadPtr((void*)address, length)) {
+        SPDLOG_INFO("[RTDiag] {} {:x}: <unreadable>", label, address);
+        return;
+    }
+
+    for (size_t line = 0; line < length; line += 0x20) {
+        std::string hex{};
+        for (size_t i = 0; i < 0x20 && line + i < length; ++i) {
+            hex += fmt::format("{:02x} ", ((const uint8_t*)address)[line + i]);
+        }
+        SPDLOG_INFO("[RTDiag] {} +0x{:03x}: {}", label, line, hex);
+    }
+}
+
+template <typename F>
+bool pre_texture_replay_call(const char* form, F&& fn) {
+    if (profile_overrides().pre_texture_ui_replay_off) {
+        SPDLOG_WARN_ONCE("[PreTextureHook] pre_texture_ui_replay=off: not duplicating the engine texture create ({})", form);
+        return false;
+    }
+
+    std::error_code ec;
+    const auto marker_path = Framework::get_persistent_dir("pre_texture_replay_crashed.marker");
+
+    if (std::filesystem::exists(marker_path, ec)) {
+        SPDLOG_WARN_ONCE("[PreTextureHook] A previous run died while duplicating the engine texture create ({}); "
+            "skipping it. Delete {} to try again.", form, marker_path.string());
+        return false;
+    }
+
+    {
+        std::ofstream marker(marker_path);
+        marker << "The game died while UEVR was duplicating the engine's texture create call (" << form << ").\n";
+    }
+
+    const bool ok = uevr_call_with_seh_guard(std::forward<F>(fn));
+    std::filesystem::remove(marker_path, ec);
+    return ok;
+}
+
+bool generic_viewport_fallback_active() {
+    if (g_framework == nullptr || !g_framework->is_dx12() ||
+        !(is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend()) || is_known_profile_game()) {
+        return false;
+    }
+
+    const auto& overrides = profile_overrides();
+
+    if (overrides.viewport_adoption.has_value()) {
+        return *overrides.viewport_adoption;
+    }
+
+    if (!scene_target_fallback_enabled()) {
+        return false;
+    }
+
+    static std::atomic<int64_t> wait_start_ms{0};
+
+    // Automatic mode is strictly a LAST RESORT: only while no scene render target exists. A game whose normal
+    // hooks already produced one (Exodus: crashed 8 s after start in UEVRBackend while probing its viewport
+    // texture every frame) must never enter this path: the adoption code treats an active fallback as a
+    // "refresh" and skips its early return. If a target appears, the 8 s window restarts from scratch.
+    if (g_hook != nullptr) {
+        const auto rtm = g_hook->get_render_target_manager();
+
+        if (rtm != nullptr && rtm->get_render_target() != nullptr) {
+            wait_start_ms.store(0);
+            return false;
+        }
+    }
+
+    const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t expected_start = 0;
+    wait_start_ms.compare_exchange_strong(expected_start, now_ms);
+
+    if (now_ms - wait_start_ms.load() > 8000) {
+        SPDLOG_WARN_ONCE("[GenericViewportFallback] No scene target from the normal hooks after 8 s; "
+            "trying exact-size viewport render target adoption");
+        return true;
+    }
+
+    return false;
+}
+
+bool supports_ue55_dedicated_ui_target_for_current_game() {
+    const auto& overrides = profile_overrides();
+
+    if (overrides.slate_output_redirect.has_value()) {
+        if (!*overrides.slate_output_redirect) {
+            return false;
+        }
+
+        if (g_framework != nullptr && g_framework->is_dx12()) {
+            SPDLOG_INFO_ONCE("[ProfileOverrides] slate_output_redirect=true: enabling the Slate output redirect for this game");
+            return true;
+        }
+    }
+
+    return supports_ue55_dedicated_ui_target_builtin();
 }
 
 bool supports_dedicated_ui_target_for_current_game() {
@@ -6872,6 +7679,7 @@ bool should_preserve_promoted_ue55_slate_target() {
         mechwarrior_clans_is_current_game() ||
         supports_borderlands4_ue554_dedicated_ui_target() ||
         supports_glory_to_the_heroes_ue554_dedicated_ui_target() ||
+        from_another_world_ue56_is_current_game() ||
         everwind_is_current_game() ||
         pokemon_emerald_is_current_game() ||
         is_deadzone_ue56_executable();
@@ -7359,7 +8167,11 @@ std::mutex g_sw_zero_company_dedicated_ui_lifetime_mutex{};
 std::vector<SWZeroCompanyDedicatedUITargetPin> g_sw_zero_company_retained_dedicated_ui_targets{};
 std::atomic<FRHITexture2D*> g_sw_zero_company_active_dedicated_ui_target{};
 
-std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
+std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture, bool* used_fallback = nullptr) {
+    if (used_fallback != nullptr) {
+        *used_fallback = false;
+    }
+
     if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
         return std::nullopt;
     }
@@ -7368,9 +8180,12 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
     constexpr std::array<uintptr_t, 3> desc_offsets{0x20, 0xe0, 0xf0};
 
     for (const auto desc_offset : desc_offsets) {
+        // [Fipetopia] This UE5.5 build uses the UE5.6-style FRHITextureDesc at +0xe0.
         if (desc_offset == 0xe0 &&
             !is_ue_5_6_dx12_backend() &&
-            !is_ue58_dx12_backend())
+            !is_ue58_dx12_backend() &&
+            !fipetopia_is_current_game() &&
+            !(pdps_is_current_game() && is_ue_5_7_or_newer()))
         {
             continue;
         }
@@ -7404,6 +8219,56 @@ std::optional<uintptr_t> ue55_find_texture_desc_offset(FRHITexture2D* texture) {
         }
 
         return desc_offset;
+    }
+
+    // [PDPS] UE5.7 build: the FRHITextureDesc is not at a known UE5.5/5.6 offset. Scan a bounded
+    // window with the same strict validation, and dump the object once so the real layout shows
+    // up in the log if nothing matches.
+    // Generic version of the same fallback: only reached when every known offset above failed
+    // (so a texture that already resolves today is never affected) and only for games that have
+    // no built-in profile. The same strict validation applies.
+    const bool generic_desc_fallback = !is_known_profile_game() && g_framework != nullptr &&
+        g_framework->is_dx12() &&
+        (is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend() || is_ue_5_7_or_newer());
+
+    if (((pdps_is_current_game() && is_ue_5_7_or_newer()) || generic_desc_fallback) &&
+        !IsBadReadPtr((void*)texture_address, 0x180)) {
+        auto looks_like_desc = [&](uintptr_t desc_offset) {
+            const auto ex = *(const int32_t*)(texture_address + desc_offset + 0x24);
+            const auto ey = *(const int32_t*)(texture_address + desc_offset + 0x28);
+            const auto mips = *(const uint8_t*)(texture_address + desc_offset + 0x30);
+            const auto samples = *(const uint8_t*)(texture_address + desc_offset + 0x31);
+            const auto dim = *(const uint8_t*)(texture_address + desc_offset + 0x32);
+            const auto fmt = *(const uint8_t*)(texture_address + desc_offset + 0x33);
+            return ex > 0 && ey > 0 && ex <= 65536 && ey <= 65536 && mips > 0 && mips <= 32 &&
+                   (samples == 1 || samples == 2 || samples == 4 || samples == 8 || samples == 16) &&
+                   dim <= 8 && fmt != 0 && fmt <= 128;
+        };
+
+        for (uintptr_t desc_offset = 0x08; desc_offset <= 0x140; desc_offset += 0x08) {
+            if (desc_offset == 0x20 || desc_offset == 0xf0) {
+                continue;
+            }
+
+            if (looks_like_desc(desc_offset)) {
+                SPDLOG_WARN_ONCE("[DescFallback] FRHITextureDesc found at scanned offset 0x{:x} for {:x}",
+                    desc_offset, texture_address);
+                if (used_fallback != nullptr) {
+                    *used_fallback = true;
+                }
+                return desc_offset;
+            }
+        }
+
+        static std::atomic<int> pdps_dump_count{0};
+        if (pdps_dump_count.fetch_add(1) < 3) {
+            SPDLOG_WARN("[DescFallback][TexDump] no descriptor found; candidate {:x} vtable={:x}",
+                texture_address, *(uintptr_t*)texture_address);
+            for (uintptr_t off = 0; off < 0x180; off += 0x20) {
+                const auto* q = (const uint64_t*)(texture_address + off);
+                SPDLOG_WARN("[DescFallback][TexDump] +0x{:03x}: {:016x} {:016x} {:016x} {:016x}", off, q[0], q[1], q[2], q[3]);
+            }
+        }
     }
 
     return std::nullopt;
@@ -7447,14 +8312,15 @@ bool ue55_dx12_try_get_native_resource_direct(
         return false;
     }
 
-    const auto desc_offset = ue55_find_texture_desc_offset(texture);
+    bool desc_fallback_used = false;
+    const auto desc_offset = ue55_find_texture_desc_offset(texture, &desc_fallback_used);
     if (!desc_offset) {
         SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.5][SlateUI] refusing {} candidate without a UE5.5/5.6 FRHITextureDesc: tex={:x}",
             source != nullptr ? source : "<unknown>", (uintptr_t)texture);
         return false;
     }
 
-    std::array<size_t, 2> direct_slots{};
+    std::array<size_t, 4> direct_slots{};
     size_t direct_slot_count = 2;
     const uevr::sw_zero_company::BinaryLayout* exact_swzc_layout{};
 
@@ -7473,6 +8339,21 @@ bool ue55_dx12_try_get_native_resource_direct(
         // build slot 4 is a hidden-sret bindless getter, not a native resource.
         direct_slots = {uevr::sw_zero_company::native_resource_slot, 0ull};
         direct_slot_count = 1;
+    } else if (pdps_is_current_game() && is_ue_5_7_or_newer()) {
+        // [PDPS] GetNativeResource slot is not known for this UE5.7 build. Only the getter's
+        // read-only path is interpreted below, so listing neighbours is safe; the first slot
+        // that yields a real D3D12 resource wins.
+        direct_slots = {6ull, 7ull, 5ull, 4ull};
+        direct_slot_count = 4;
+    } else if (desc_fallback_used) {
+        // Descriptor found by the generic scan: the virtual ABI is unknown. Only the getter's
+        // read-only path is interpreted below, so trying neighbouring slots is safe.
+        direct_slots = {6ull, 7ull, 5ull, 4ull};
+        direct_slot_count = 4;
+    } else if (*desc_offset == 0xe0 && fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) {
+        // [Fipetopia] Confirmed from its log: GetNativeResource is slot 6 on this build.
+        direct_slots = {6ull, 7ull};
+        direct_slot_count = 2;
     } else if (*desc_offset == 0xe0) {
         // Confirmed from Redemption's UE5.6 FD3D12Texture vtable/PDB.
         direct_slots = {7ull, 0ull};
@@ -18390,6 +19271,17 @@ bool FFakeStereoRenderingHook::hook() {
             SPDLOG_WARN("Failed to find version in executable");
         }
 
+        // BOTN's UE 4.27.3 executable uses a custom PE file version, so neither
+        // the generic engine scan nor the stock 4.27 file-version check matches.
+        // Its UE4.27 call layout requires the dedicated fallback below; routing
+        // it through the generic fallback installs an incompatible stereo device
+        // and crashes on the first LocalPlayer projection-data query.
+        const auto executable_path = utility::get_module_pathw(utility::get_executable());
+        if (executable_path && uevr::games::is_botn_executable_path(*executable_path)) {
+            SPDLOG_INFO("[BOTN] Selecting UE 4.27 stereo-device fallback for custom-version executable");
+            return nonstandard_create_stereo_device_hook_4_27();
+        }
+
         // Check for version 5.54.0.0
         if (check_file_version(0x50005, 0x40000)) {
             return nonstandard_create_stereo_device_hook_5_54();
@@ -21138,6 +22030,46 @@ void FFakeStereoRenderingHook::viewport_draw_hook(void* viewport, bool should_pr
     call_orig();
 }
 
+// On UE5.5+ the FRenderTarget vtable has GetDisplayGamma at slot 6 and GetRenderTargetTexture at slot 2, but the
+// SDK lookup can fail on the first draw and silently fall back to slot 1, which the engine never calls. Before
+// trusting slot 2 this calls it once as a plain getter and checks that it yields a reference to a texture object
+// whose vtable lives inside the game executable (the same shape every validated UE5.5 title returns).
+static bool validate_viewport_render_target_texture_slot(void** vtable, void* viewport, size_t slot) {
+    if (vtable == nullptr || viewport == nullptr || vtable[slot] == nullptr) {
+        return false;
+    }
+
+    using GetterFn = FRHITexture2D** (*)(void*);
+    FRHITexture2D** texture_ref = nullptr;
+
+    __try {
+        texture_ref = reinterpret_cast<GetterFn>(vtable[slot])(viewport);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (texture_ref == nullptr || IsBadReadPtr(texture_ref, sizeof(void*))) {
+        return false;
+    }
+
+    const auto texture = reinterpret_cast<uintptr_t*>(*texture_ref);
+
+    if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
+        return false;
+    }
+
+    const auto module_base = (uintptr_t)utility::get_executable();
+    const auto module_size = utility::get_module_size(utility::get_executable()).value_or(0);
+    const auto texture_vtable = *texture;
+
+    return module_size != 0 && texture_vtable >= module_base && texture_vtable < module_base + module_size;
+}
+
+// Number of times the hooked FSlateRHIRenderer::DrawWindow_RenderThread has actually been entered.
+// The scan can pick a function the engine never calls in this build, which leaves the Slate thread id
+// unset and disables every UI redirect that depends on it.
+static std::atomic<uint64_t> g_slate_draw_window_call_count{0};
+
 // This function needs some more work for more rigorous filtering
 // However it does its job on the relevant titles
 // This is only used for the UI compatibility mode.
@@ -21429,12 +22361,23 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         pokemon_emerald_is_current_game() && is_ue_5_6_dx12_backend();
     const bool sw_zero_company_ue56_dx12_viewport_adoption =
         sw_zero_company_ue56_is_current_game() && is_ue_5_6_dx12_backend();
+    const bool from_another_world_ue56_dx12_viewport_adoption =
+        from_another_world_ue56_is_current_game() && is_ue_5_6_dx12_backend();
     const bool bodycam_ue554_dx12_viewport_adoption =
         bodycam_ue554_is_current_game() && is_ue_5_5_dx12_backend();
     const bool goweday_viewport_adoption = goweday_ue561_dx12_runtime();
     const bool is_goweday_post_draw = goweday_viewport_adoption && source != nullptr &&
         std::strcmp(source, "UGameViewportClient::Draw post") == 0;
     if (goweday_viewport_adoption && !is_goweday_post_draw) { return; }
+    // [Fipetopia] Generic UE5.5 D3D12 title that is not on any other profile. Adopt the
+    // engine-owned VR-sized FSceneViewport target through the same size-gated path that
+    // Dead Island 2 uses, instead of failing closed with "not adopting it yet".
+    const bool override_viewport_adoption = profile_overrides().viewport_adoption.value_or(false) &&
+        g_framework != nullptr && g_framework->is_dx12() &&
+        (is_ue_5_5_dx12_backend() || is_ue_5_6_dx12_backend());
+    const bool fipetopia_ue55_dx12_viewport_adoption =
+        (fipetopia_is_current_game() && is_ue_5_5_dx12_backend()) || override_viewport_adoption ||
+        generic_viewport_fallback_active();
     const bool stalker2_ue55_dx12_viewport_observation =
         stalker2_uses_ue55_draw_windows_array_layout() && g_framework->is_dx12();
     bool allow_scene_viewport_rt_adoption =
@@ -21442,7 +22385,9 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         naruto_ue416_dx11_viewport_adoption || dead_island_2_ue425_dx12_viewport_adoption ||
         pokemon_emerald_ue56_dx12_viewport_adoption ||
         sw_zero_company_ue56_dx12_viewport_adoption ||
-        bodycam_ue554_dx12_viewport_adoption || goweday_viewport_adoption || ffrs_viewport_adoption;
+        from_another_world_ue56_dx12_viewport_adoption ||
+        bodycam_ue554_dx12_viewport_adoption || goweday_viewport_adoption || ffrs_viewport_adoption ||
+        fipetopia_ue55_dx12_viewport_adoption;
     const auto log_prefix = ffrs_viewport_adoption ? "[FFRS][UE5.6.1][RT]" :
         goweday_viewport_adoption ? "[GoWEDay][UE5.6.1][RT]" : bodycam_ue554_dx12_viewport_adoption
         ? "[Bodycam][UE5.5.4][RT]"
@@ -21458,9 +22403,11 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
                         ? "[PokemonEmerald][UE5.6][RT]"
                         : (sw_zero_company_ue56_dx12_viewport_adoption
                             ? "[SWZeroCompany][UE5.6][RT]"
-                            : (stalker2_ue55_dx12_viewport_observation
-                                ? "[Stalker2][UE5.5][SyncedRT]"
-                                : "[SHf]")))))));
+                            : (from_another_world_ue56_dx12_viewport_adoption
+                                ? "[FromAnotherWorld][UE5.6.1][RT]"
+                                : (stalker2_ue55_dx12_viewport_observation
+                                    ? "[Stalker2][UE5.5][SyncedRT]"
+                                    : "[SHf]"))))))));
     const auto source_name = source != nullptr ? source : "<unknown>";
     const bool everspace2_direct_observation =
         everspace2_is_current_game() && is_ue_5_5_dx12_backend();
@@ -21501,6 +22448,9 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
     }
 
     allow_scene_viewport_rt_adoption |= stalker2_ue55_synced_viewport_adoption;
+    if (profile_overrides().viewport_adoption.has_value() && !*profile_overrides().viewport_adoption) {
+        allow_scene_viewport_rt_adoption = false;
+    }
 
     auto rtm = get_render_target_manager();
 
@@ -21571,8 +22521,13 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         sw_zero_company_ue56_dx12_viewport_adoption &&
         source != nullptr &&
         std::strcmp(source, "UGameViewportClient::Draw viewport") == 0;
+    const bool is_from_another_world_viewport_refresh =
+        from_another_world_ue56_dx12_viewport_adoption &&
+        source != nullptr &&
+        std::strcmp(source, "UGameViewportClient::Draw viewport") == 0;
     const bool is_bodycam_viewport_refresh = bodycam_ue554_dx12_viewport_adoption;
     const bool is_stalker2_viewport_refresh = stalker2_ue55_synced_viewport_adoption;
+    const bool is_fipetopia_viewport_refresh = fipetopia_ue55_dx12_viewport_adoption;
 
     if (!everspace2_direct_observation &&
         current_target != nullptr &&
@@ -21582,10 +22537,12 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         !is_dead_island_2_viewport_refresh &&
         !is_pokemon_emerald_viewport_refresh &&
         !is_sw_zero_company_viewport_refresh &&
+        !is_from_another_world_viewport_refresh &&
         !is_goweday_post_draw &&
         !is_ffrs_post_draw &&
         !is_bodycam_viewport_refresh &&
-        !is_stalker2_viewport_refresh)
+        !is_stalker2_viewport_refresh &&
+        !is_fipetopia_viewport_refresh)
     {
         return;
     }
@@ -21874,12 +22831,17 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         const bool is_sw_zero_company_viewport_bootstrap =
             sw_zero_company_ue56_is_current_game() &&
             is_known_viewport_source;
+        const bool is_from_another_world_viewport_bootstrap =
+            from_another_world_ue56_is_current_game() &&
+            is_known_viewport_source;
         const bool discovered =
             is_pokemon_emerald_viewport_bootstrap
                 ? pokemon_emerald_ue56_try_bootstrap_scene_target(candidate, source, &native_resource, &desc)
                 : is_sw_zero_company_viewport_bootstrap
                     ? sw_zero_company_ue56_try_bootstrap_scene_target(candidate, source, &native_resource, &desc)
-                    : ue56_dx12_try_get_native_resource(candidate, source, &native_resource, &desc);
+                    : is_from_another_world_viewport_bootstrap
+                        ? from_another_world_try_get_native_resource(candidate, source, &native_resource, &desc)
+                        : ue56_dx12_try_get_native_resource(candidate, source, &native_resource, &desc);
 
         if (!discovered) {            SPDLOG_WARNING_EVERY_N_SEC(2, "[UE5.6][RT] Failing closed for FSceneViewport render target from {}; waiting for D3D12 texture/backbuffer hooks", source);
             return;
@@ -21998,9 +22960,11 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         naruto_ue416_dx11_viewport_adoption ||
         dead_island_2_ue425_dx12_viewport_adoption ||
         sw_zero_company_ue56_dx12_viewport_adoption ||
+        from_another_world_ue56_dx12_viewport_adoption ||
         bodycam_ue554_dx12_viewport_adoption ||
         goweday_viewport_adoption || ffrs_viewport_adoption ||
-        stalker2_ue55_synced_viewport_adoption)
+        stalker2_ue55_synced_viewport_adoption ||
+        fipetopia_ue55_dx12_viewport_adoption)
     {
         // Dead Island keeps its engine-owned side-by-side target in Synced
         // Sequential. Only Naruto transitions to a single-eye source in AFR.
@@ -22023,6 +22987,24 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
             native_height == expected_height;
 
         if (!expected_extent) {
+            // [Fipetopia] The game renders a secondary scene (a ~1140x1590 render-to-texture
+            // view family) every frame through FSceneViewFamily::RenderTarget. Treating it as a
+            // rejected main target reset the observation and cleared the adopted VR target every
+            // frame, leaving D3D12 with a null back buffer and causing stutter. Ignore it here;
+            // the main viewport's own Draw viewport source still retires stale targets below.
+            if (fipetopia_ue55_dx12_viewport_adoption && current_target != nullptr &&
+                source != nullptr && std::strcmp(source, "FSceneViewFamily::RenderTarget") == 0)
+            {
+                SPDLOG_INFO_EVERY_N_SEC(
+                    5,
+                    "{} [Fipetopia] Ignoring secondary non-VR-sized scene view target {:x} [{}x{}] so the adopted VR target is kept",
+                    log_prefix,
+                    (uintptr_t)candidate,
+                    native_width,
+                    native_height);
+                return;
+            }
+
             rtm->reset_ue58_scene_target_observation();
 
             if (sw_zero_company_ue56_dx12_viewport_adoption) {
@@ -22788,11 +23770,52 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
         viewport != nullptr &&
         !dead_island_waiting_for_scene)
     {
-        if (g_hook->m_viewport_get_render_target_texture_hook == nullptr) {
-            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture...");
+        // Retry about once per second (for up to three minutes) instead of latching onto a bad guess: the
+        // viewport has no render target yet on the very first draw.
+        static uint32_t s_get_rt_texture_attempts = 0;
+        static bool s_get_rt_texture_dumped = false;
+        const bool attempt_get_rt_texture_hook =
+            g_hook->m_viewport_get_render_target_texture_hook == nullptr &&
+            (s_get_rt_texture_attempts++ % 60) == 0 &&
+            s_get_rt_texture_attempts <= 60 * 180;
+
+        if (attempt_get_rt_texture_hook) {
+            SPDLOG_INFO("Hooking FViewport::GetRenderTargetTexture... (attempt {})", s_get_rt_texture_attempts);
             void** vp_vtable = *(void***)viewport;
             sdk::FRenderTarget::update_offsets(viewport);
-            const auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            auto render_target_texture_index = sdk::FRenderTarget::get_render_target_texture_index();
+            const auto display_gamma_index = sdk::FRenderTarget::get_display_gamma_index();
+
+            // Default fallback on the UE5.5+ layout: GetRenderTargetTexture is really slot 2.
+            if (display_gamma_index && *display_gamma_index == 6 &&
+                render_target_texture_index && *render_target_texture_index == 1)
+            {
+                if (validate_viewport_render_target_texture_slot(vp_vtable, viewport, 2)) {
+                    SPDLOG_INFO("[UI-DIAG] Slot 1 is the SDK fallback guess; slot 2 validated as FViewport::GetRenderTargetTexture, using it");
+                    render_target_texture_index = 2;
+                } else {
+                    SPDLOG_WARN("[UI-DIAG] Slot 1 is the SDK fallback guess and slot 2 is not valid yet; deferring the hook and retrying");
+                    render_target_texture_index = std::nullopt;
+                }
+            }
+
+            // [UI-DIAG] Read-only dump of the first FViewport vtable slots so the correct
+            // GetRenderTargetTexture slot can be identified if the detected one is a fallback guess.
+            if (!s_get_rt_texture_dumped || render_target_texture_index) {
+                s_get_rt_texture_dumped = true;
+                const auto module_base = (uintptr_t)GetModuleHandleW(nullptr);
+                for (size_t slot = 0; slot < 12; ++slot) {
+                    const auto fn = (uintptr_t)vp_vtable[slot];
+                    uint8_t bytes[12]{};
+                    bool readable = fn != 0 && !IsBadReadPtr((void*)fn, sizeof(bytes));
+                    if (readable) { memcpy(bytes, (void*)fn, sizeof(bytes)); }
+                    SPDLOG_INFO("[UI-DIAG][vtable] slot {} -> {:x} (rva {:x}) bytes {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                        slot, fn, fn >= module_base ? fn - module_base : 0,
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]);
+                }
+                SPDLOG_INFO("[UI-DIAG][vtable] detected GetRenderTargetTexture index = {}",
+                    render_target_texture_index ? (int)*render_target_texture_index : -1);
+            }
 
             if (render_target_texture_index) {
                 g_hook->m_viewport_get_render_target_texture_hook =
@@ -23788,6 +24811,28 @@ struct SceneViewExtensionAnalyzer {
 
             if (func.call_count++ == 0) {
                 SPDLOG_INFO("[Stage 2] SceneViewExtension Index {} called for the first time!", N);
+            }
+
+            // Diagnostic (profile_overrides.txt: rt_diagnostics=true): while the frame count discovery is
+            // still unresolved, report its progress every 3 s so a run where it never completes can be
+            // explained from the log (call counts and how often each candidate's counter advanced by 1).
+            if (profile_overrides().rt_diagnostics && !has_found_begin_render_viewfamily) {
+                static std::atomic<int64_t> stage2_diag_last_ms{0};
+                const auto now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                auto last_ms = stage2_diag_last_ms.load();
+
+                if (now_ms - last_ms > 3000 && stage2_diag_last_ms.compare_exchange_strong(last_ms, now_ms)) {
+                    SPDLOG_INFO("[Stage2Diag] unresolved: total_calls={} analyzed_functions={}", total_call_count, functions.size());
+
+                    for (const auto& [diag_index, diag_func] : functions) {
+                        SPDLOG_INFO("[Stage2Diag] idx={} calls={} a2_ok={} a3_ok={} off_a2=0x{:x} off_a3=0x{:x} fc_a2={} fc_a3={}",
+                            diag_index, diag_func.call_count,
+                            diag_func.times_frame_count_correct_a2, diag_func.times_frame_count_correct_a3,
+                            diag_func.frame_count_offset_a2, diag_func.frame_count_offset_a3,
+                            diag_func.frame_count_a2, diag_func.frame_count_a3);
+                    }
+                }
             }
 
             const auto& last_view_family_data_a2 = func.a2_data;
@@ -30635,21 +31680,31 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
         return;
     }
 
-    // okay well I think this evaluates to false all the time
-    // but apparently it has been working for a LONG TIME so I'm not going to touch this until after release
-    // (the else statement still handles everything... fine?)
-    const auto has_good_root = 
+    // Validate the command-list and root pointers before dereferencing them.
+    // IMPORTANT: equality binds more tightly than bitwise AND in C++; the old
+    // expression `pointer & 1 == 0` was parsed as `pointer & (1 == 0)`,
+    // making the test false for every pointer and forcing the Slate fallback.
+    // Parenthesize the alignment test so it actually checks the low bit.
+    const auto command_list_address = reinterpret_cast<uintptr_t>(cmd_list);
+    const bool command_list_readable =
         cmd_list != nullptr &&
-        ((uintptr_t)cmd_list & 1 == 0) &&
-        cmd_list->root != nullptr &&
-        ((uintptr_t)cmd_list->root & 1 == 0);
+        (command_list_address & (alignof(void*) - 1)) == 0 &&
+        !IsBadReadPtr(cmd_list, sizeof(void*));
+
+    auto* command_root = command_list_readable ? cmd_list->root : nullptr;
+    const auto command_root_address = reinterpret_cast<uintptr_t>(command_root);
+    const auto has_good_root =
+        command_list_readable &&
+        command_root != nullptr &&
+        (command_root_address & (alignof(void*) - 1)) == 0 &&
+        !IsBadReadPtr(command_root, sizeof(void*));
 
     // Hijack the top command in the command list so we can enqueue the render poses on the RHI thread
     if (has_good_root) {
         SPDLOG_INFO_ONCE("Command list root is good");
 
         if (!analyzed_root_already) try {
-            auto root = cmd_list->root;
+            auto root = command_root;
 
             auto analyze_for_ue5 = [&]() {
                 // Find the real command list.
@@ -30736,9 +31791,9 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
             enqueue_poses_on_slate_thread();
         } else try {
             if (!is_old_command_base) {
-                SceneViewExtensionAnalyzer::hook_new_rhi_command((sdk::FRHICommandBase_New*)cmd_list->root, frame_count + compensation);
+                SceneViewExtensionAnalyzer::hook_new_rhi_command((sdk::FRHICommandBase_New*)command_root, frame_count + compensation);
             } else {
-                SceneViewExtensionAnalyzer::hook_old_rhi_command((sdk::FRHICommandBase_Old*)cmd_list->root, frame_count + compensation);
+                SceneViewExtensionAnalyzer::hook_old_rhi_command((sdk::FRHICommandBase_Old*)command_root, frame_count + compensation);
             }
         } catch(...) {
             SPDLOG_INFO_ONCE("Failed to hook command list, falling back to Slate thread hook");
@@ -32399,9 +33454,19 @@ bool FFakeStereoRenderingHook::is_stereo_enabled(FFakeStereoRendering* stereo) {
     // so InitRHI cannot retrieve our render-target manager.
     const bool draw_observation_required =
         uses_reviewed_modern_stereo_contract() || bodycam_ue554_is_current_game();
+    // Generic safety net: some games derive their own viewport client and never reach the stock
+    // UGameViewportClient::Draw that we hook (the Bodycam case above). Stereo then stays disabled
+    // forever, the engine's stereo helper returns no render target manager, and the viewport is
+    // never reallocated to VR size (black screen). If the hook has been installed but was never
+    // observed after a grace period, fall back to the HMD-state path below. Games that observe
+    // Draw normally are unaffected because the grace timer never expires for them.
+    const bool draw_hook_unreachable = evaluate_draw_hook_unreachable(
+        hook->m_has_game_viewport_client_draw_hook, game_viewport_draw_observed, draw_observation_required);
+
     const bool has_usable_game_viewport_draw =
         hook->m_has_game_viewport_client_draw_hook &&
-        (!draw_observation_required || game_viewport_draw_observed);
+        (!draw_observation_required || game_viewport_draw_observed) &&
+        !draw_hook_unreachable;
 
     if (bodycam_ue554_is_current_game() &&
         hook->m_has_game_viewport_client_draw_hook &&
@@ -32683,6 +33748,21 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
                 SPDLOG_INFO_ONCE(
                     "[Everspace2][OpenXR][render-pose] Publishing HMD poses from CalculateStereoViewOffset");
             }
+        } else if (g_hook->m_has_view_extension_hook &&
+                   evaluate_draw_hook_unreachable(
+                       g_hook->m_has_game_viewport_client_draw_hook,
+                       g_hook->m_game_viewport_client_draw_observed.load(std::memory_order_acquire),
+                       uses_reviewed_modern_stereo_contract() || bodycam_ue554_is_current_game()) &&
+                   runtime != nullptr && runtime->ready())
+        {
+            // The normal per-frame pose update runs inside UGameViewportClient::Draw, which this game
+            // never reaches. Publish the HMD pose here, right before the first eye consumes it, the same
+            // way the Draw hook would (and the way Everspace 2's profile does).
+            const auto observed_engine_frame = runtime->internal_frame_count;
+            g_frame_count = observed_engine_frame;
+            g_hook->observe_native_frame_engine(observed_engine_frame);
+            vr->update_hmd_state(true, runtime->internal_frame_count + 1);
+            SPDLOG_INFO_ONCE("[PoseFallback] Publishing HMD poses from CalculateStereoViewOffset because UGameViewportClient::Draw is never reached");
         } else if (!g_hook->m_has_view_extension_hook &&
                    (!g_hook->m_has_game_viewport_client_draw_hook ||
                     (uses_reviewed_modern_stereo_contract() &&
@@ -33232,6 +34312,29 @@ __forceinline void FFakeStereoRenderingHook::render_texture_render_thread(FFakeS
         const auto return_address = (uintptr_t)_ReturnAddress();
         SPDLOG_INFO(" Return address: {:x}", return_address);
         g_hook->attempt_hook_slate_thread(return_address);
+    }
+
+    // If a DrawWindow_RenderThread hook was installed but the engine has never entered it, it sits on the wrong
+    // function. Stage 1 (after ~10s of VR rendering) re-hooks using the alternate scan result; stage 2 (after ~30s)
+    // falls back to the RenderTexture_RenderThread return-address method. The hook has never been entered, so
+    // removing it cannot race with a running call.
+    if (g_slate_draw_window_call_count.load(std::memory_order_relaxed) == 0 &&
+        g_hook->m_attempted_hook_slate_thread && VR::get()->is_hmd_active())
+    {
+        static uint32_t s_slate_never_fired_frames = 0;
+        ++s_slate_never_fired_frames;
+
+        if (s_slate_never_fired_frames == 600 && !g_hook->m_attempted_hook_slate_thread_alternate) {
+            SPDLOG_WARN("[UI-DIAG] DrawWindow_RenderThread hook was never entered after {} frames; retrying with the alternate scan result", s_slate_never_fired_frames);
+            g_hook->m_slate_thread_hook.reset();
+            g_hook->m_hooked_slate_thread = false;
+            g_hook->attempt_hook_slate_thread(0, true);
+        } else if (s_slate_never_fired_frames == 1800) {
+            SPDLOG_WARN("[UI-DIAG] DrawWindow_RenderThread hook still never entered after {} frames; retrying with the RenderTexture_RenderThread return address", s_slate_never_fired_frames);
+            g_hook->m_slate_thread_hook.reset();
+            g_hook->m_hooked_slate_thread = false;
+            g_hook->attempt_hook_slate_thread((uintptr_t)_ReturnAddress());
+        }
     }
 
     namespace p = uevr::paradoxdrive_rhi;
@@ -35160,6 +36263,24 @@ bool ue58_dx11_validate_dedicated_ui_target(
     }
 
     return true;
+}
+
+FRHITexture2D* ue58_dx11_get_owned_ui_rhi_texture(sdk::UTexture* texture) {
+    if (!is_ue58_dx11_dedicated_ui_backend() || texture == nullptr ||
+        !sdk::UTexture::update_render_resource_offset_texture2d(texture))
+    {
+        return nullptr;
+    }
+
+    auto* const resource = (sdk::FTextureRenderTargetResource*)texture->get_resource();
+    if (resource == nullptr ||
+        !sdk::FTexture::update_rhi_resource_offset_texture2d((sdk::FTexture*)resource))
+    {
+        return nullptr;
+    }
+
+    auto* const rhi_texture = resource->get_texture_rhi();
+    return rhi_texture != nullptr && !IsBadReadPtr(rhi_texture, sizeof(void*)) ? rhi_texture : nullptr;
 }
 
 bool ue58_dx11_route_slate_output_texture(
@@ -39406,6 +40527,7 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     SPDLOG_INFO_ONCE("SlateRHIRenderer::DrawWindow_RenderThread called!");
 #endif
 
+    g_slate_draw_window_call_count.fetch_add(1, std::memory_order_relaxed);
     g_framework->notify_render_activity();
 
     if (!g_framework->is_game_data_intialized() || a2 == nullptr) {
@@ -39424,6 +40546,10 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
             get_ue58_slate_ui_resource_worker().execute();
             g_hook->get_render_target_manager()->service_ue58_ui_initialization(uevr::ue58_ui::Source::Slate);
         }
+
+        // Always safe: an empty queue is a no-op, and a job queued before PreRender was seen must still
+        // finish if PreRender shows up later.
+        get_generic_slate_ui_resource_worker().execute();
     }};
 
     auto viewport_info = (sdk::FViewportInfo*)a3;
@@ -40902,6 +42028,43 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     };
     utility::ScopeGuard naruto_slate_scope_guard{restore_naruto_slate_scope};
 
+    // [PDPS] Diagnostic only: record what Slate is about to draw into so the HUD placement
+    // problem (HUD in the left eye, clipped) can be traced from the log. No behavior change.
+    if (pdps_is_current_game() && is_ue_5_7_or_newer()) {
+        const auto describe = [](FRHITexture2D* tex, uint64_t& w, uint64_t& h) {
+            w = 0;
+            h = 0;
+            try {
+                if (tex != nullptr && !IsBadReadPtr(tex, sizeof(void*))) {
+                    const auto native = (ID3D12Resource*)tex->get_native_resource();
+                    if (native != nullptr && !IsBadReadPtr(native, sizeof(void*))) {
+                        const auto d = native->GetDesc();
+                        w = d.Width;
+                        h = d.Height;
+                    }
+                }
+            } catch (...) {
+            }
+        };
+
+        uint64_t engine_w{}, engine_h{}, ui_w{}, ui_h{}, scene_w{}, scene_h{};
+        describe(engine_texture, engine_w, engine_h);
+        describe(ui_target, ui_w, ui_h);
+        describe(rtm->get_render_target(), scene_w, scene_h);
+
+        SPDLOG_INFO_EVERY_N_SEC(5,
+            "[PDPS][SlateUI] cell={:x} engine_tex={:x} [{}x{}] ui_target={:x} [{}x{}] scene_rt={:x} [{}x{}] engine_is_scene={} ui_is_scene={} dedicated={:x} slate_resource={:x} viewport_info={:x}",
+            (uintptr_t)slate_texture_cell,
+            (uintptr_t)engine_texture, engine_w, engine_h,
+            (uintptr_t)ui_target, ui_w, ui_h,
+            (uintptr_t)rtm->get_render_target(), scene_w, scene_h,
+            engine_texture == rtm->get_render_target(),
+            ui_target == rtm->get_render_target(),
+            (uintptr_t)rtm->get_dedicated_ui_target(),
+            (uintptr_t)slate_resource,
+            (uintptr_t)viewport_info);
+    }
+
     beta_slate_redirected = reviewed_test_slate;
     *slate_texture_cell = ui_target;
 
@@ -40983,6 +42146,68 @@ void VRRenderTargetManager_Base::update_viewport(bool use_separate_rt, const sdk
 
     if (!g_framework->is_game_data_intialized()) {
         return;
+    }
+
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[RTDiag] update_viewport: use_separate_rt={} fviewport={:x} widget={:x} force_offset={}",
+            use_separate_rt, (uintptr_t)&vp, (uintptr_t)vp_widget,
+            m_viewport_force_separate_rt_offset ? (int64_t)*m_viewport_force_separate_rt_offset : -1);
+
+        // One-time dump of the FSceneViewport virtuals that run after NeedReAllocate returns true
+        // (slot +0x1c8 is the virtual called right after it in the engine code, +0x1d8 is the
+        // InitDynamicRHI slot two entries later). The bytes let the code be read from the log.
+        static std::atomic<bool> rtdiag_vtable_dumped{false};
+        if (!rtdiag_vtable_dumped.exchange(true)) {
+            // The engine passes the very object whose vtable holds UpdateViewportRHI (+0x1c8) as the
+            // viewport argument, so the vtable is read from &vp itself.
+            const auto fsv = (uintptr_t)&vp;
+            if (!IsBadReadPtr((void*)fsv, sizeof(void*))) {
+                const auto vtable = *(uintptr_t*)fsv;
+                const auto exe = (uintptr_t)utility::get_executable();
+                if (vtable != 0 && !IsBadReadPtr((void*)(vtable + 0x1e0), sizeof(void*))) {
+                    SPDLOG_INFO("[RTDiag] FViewport={:x} vtable={:x} (rva {:x}) [v2]", fsv, vtable, vtable - exe);
+                    for (const size_t slot_off : {size_t{0x1c8}, size_t{0x1d8}}) {
+                        const auto fn = *(uintptr_t*)(vtable + slot_off);
+                        SPDLOG_INFO("[RTDiag] v3 vtable slot +0x{:x} -> {:x} (rva {:x})", slot_off, fn, fn - exe);
+                    }
+
+                    // Slot +0x1b8 is the virtual the engine calls before it will touch the stereo
+                    // render target manager (looks like FViewport::IsStereoRenderingAllowed). Dump its
+                    // bytes and log what it returns for this viewport. It is a const getter.
+                    const auto gate_fn = *(uintptr_t*)(vtable + 0x1b8);
+                    SPDLOG_INFO("[RTDiag] v3 gate slot +0x1b8 -> {:x} (rva {:x})", gate_fn, gate_fn - exe);
+                    if (gate_fn != 0 && !IsBadReadPtr((void*)gate_fn, 0x60)) {
+                        for (size_t line = 0; line < 0x60; line += 0x30) {
+                            std::string hex{};
+                            for (size_t i = 0; i < 0x30; ++i) {
+                                hex += fmt::format("{:02x} ", ((const uint8_t*)gate_fn)[line + i]);
+                            }
+                            SPDLOG_INFO("[RTDiag] v3 gate +0x{:02x}: {}", line, hex);
+                        }
+                        // Do not invoke this engine virtual from the diagnostic path.
+                        // Its signature/dispatch contract has not been verified for this game;
+                        // calling it manually can dereference invalid state during viewport setup.
+                        SPDLOG_INFO("[RTDiag] v3 gate call skipped (inspection only)");
+                    }
+                }
+            }
+        }
+
+        if (m_viewport_force_separate_rt_offset) {
+            // Dump a window of bytes around the discovered offset for both possible bases
+            // (FViewport and the FSceneViewport that contains it at -0x8) to check the flag layout.
+            for (const intptr_t base_adjust : {intptr_t{0}, intptr_t{-8}}) {
+                const auto base = (uintptr_t)&vp + base_adjust;
+                const auto start = base + *m_viewport_force_separate_rt_offset - 4;
+
+                if (!IsBadReadPtr((void*)start, 8)) {
+                    const auto* b = (const uint8_t*)start;
+                    SPDLOG_INFO_EVERY_N_SEC(5,
+                        "[RTDiag] flags around offset 0x{:x} (base{:+}): [-4..+3] {:02x} {:02x} {:02x} {:02x} | {:02x} {:02x} {:02x} {:02x}",
+                        *m_viewport_force_separate_rt_offset, base_adjust, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+                }
+            }
+        }
     }
 
     shf_force_scene_viewport_separate_rt(vp, "RenderTargetManager::UpdateViewport");
@@ -41245,6 +42470,11 @@ VRRenderTargetManager_Base::retire_everspace2_scene_target_snapshot(const char* 
 void VRRenderTargetManager_Base::calculate_render_target_size(const sdk::FViewport& viewport, uint32_t& x, uint32_t& y) {
     SPDLOG_INFO_ONCE("VRRenderTargetManager_Base::calculate_render_target_size called!");
 
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[RTDiag] calculate_render_target_size: viewport={:x} in={}x{}",
+            (uintptr_t)&viewport, x, y);
+    }
+
 #ifdef FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
     SPDLOG_INFO("calculate render target size called!");
 #endif
@@ -41277,6 +42507,15 @@ void VRRenderTargetManager_Base::calculate_render_target_size(const sdk::FViewpo
 
 bool VRRenderTargetManager_Base::need_reallocate_view_target(const sdk::FViewport& Viewport) {
     SPDLOG_INFO_ONCE("VRRenderTargetManager_Base::need_reallocate_view_target called!");
+
+    if (profile_overrides().rt_diagnostics) {
+        SPDLOG_INFO_EVERY_N_SEC(5,
+            "[RTDiag] need_reallocate_view_target: viewport={:x} last={}x{} hmd={}x{} should_recreate={} force_offset={}",
+            (uintptr_t)&Viewport, this->last_width, this->last_height,
+            VR::get()->get_hmd_width(), VR::get()->get_hmd_height(),
+            g_hook->should_recreate_textures(),
+            m_viewport_force_separate_rt_offset ? (int64_t)*m_viewport_force_separate_rt_offset : -1);
+    }
 
     if (!g_framework->is_game_data_intialized()) {
         return false;
@@ -42254,6 +43493,22 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         if (ctx.rcx != 0 && std::abs((int64_t)ctx.rcx - (int64_t)ctx.rsp) <= 0x300) {
             SPDLOG_INFO("Weird form of E8 call detected...");
 
+            if (profile_overrides().rt_diagnostics) {
+                const auto exe = (uintptr_t)utility::get_executable();
+                g_diag_weird_e8_slot.store(ctx.rcx);
+                SPDLOG_INFO("[RTDiag] weird E8 callee={:x} (rva {:x}) rcx={:x} rdx={:x} r8={:x} r9={:x} rsp={:x}",
+                    func_ptr, func_ptr - exe, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9, ctx.rsp);
+                rtdiag_hex_dump("weird E8 rcx", ctx.rcx, 0x40);
+                rtdiag_hex_dump("weird E8 callee bytes", func_ptr, 0x140);
+
+                const auto* diag_stack = (const uintptr_t*)(ctx.rsp + 0x20);
+                if (!IsBadReadPtr((void*)diag_stack, 12 * sizeof(uintptr_t))) {
+                    for (int i = 0; i < 12; ++i) {
+                        SPDLOG_INFO("[RTDiag] weird E8 stack_args[{}] = {:x}", i, diag_stack[i]);
+                    }
+                }
+            }
+
             // RDX check is to make sure RDX is a pointer and not something like the width which would be a relatively small integer
             if (rtm->is_using_texture_desc && rtm->is_version_greq_5_1 && ctx.rdx >= 65535) {
                 SPDLOG_INFO("Calling UE5 texture desc version of texture create");
@@ -42295,7 +43550,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     }
                 }
 
-                func(&out, ctx.rdx, ctx.r8, ctx.r9);
+                if (!pre_texture_replay_call("UE5 desc form", [&]() { func(&out, ctx.rdx, ctx.r8, ctx.r9); })) {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (UE5 desc form) was skipped or faulted; no dedicated UI texture");
+                    out.texture = nullptr;
+                }
 
                 if (width_offset && height_offset) {
                     auto& x = *(int32_t*)(ctx.rdx + *width_offset);
@@ -42327,11 +43585,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                func(&out, (uint32_t)size.x, (uint32_t)size.y, 2,
-                    stack_args[0], stack_args[1], 
-                    stack_args[2], stack_args[3],
-                    stack_args[4],
-                    stack_args[7], stack_args[8], stack_args[9]);
+                if (!pre_texture_replay_call("weird E8 form", [&]() {
+                        func(&out, (uint32_t)size.x, (uint32_t)size.y, 2,
+                            stack_args[0], stack_args[1],
+                            stack_args[2], stack_args[3],
+                            stack_args[4],
+                            stack_args[7], stack_args[8], stack_args[9]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (weird E8 form) was skipped or faulted; "
+                        "no dedicated UI texture, the engine's own allocation still runs");
+                    out.texture = nullptr;
+                }
             }
         } else {
             ctx.r8 = 2; // PF_B8G8R8A8
@@ -42380,12 +43645,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     uintptr_t additional,
                     uintptr_t additional2) = (decltype(func))func_ptr;
 
-                func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
-                    stack_args[0], stack_args[1], 
-                    stack_args[2], stack_args[3],
-                    stack_args[4],
-                    &out, &shader_out,
-                    stack_args[7], stack_args[8]);
+                if (!pre_texture_replay_call("hardcoded E8 form", [&]() {
+                        func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
+                            stack_args[0], stack_args[1],
+                            stack_args[2], stack_args[3],
+                            stack_args[4],
+                            &out, &shader_out,
+                            stack_args[7], stack_args[8]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (hardcoded E8 form) was skipped or faulted; no dedicated UI texture");
+                    out.texture = nullptr;
+                }
             } else {
                 // dynamically generate the function call
                 SPDLOG_INFO("Calling E8 version of texture create with dynamically generated function signature");
@@ -42413,12 +43684,18 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                 cloned_stack[*texture_argument_index] = (uintptr_t)&out;
                 cloned_stack[*shader_argument_index] = (uintptr_t)&shader_out;
 
-                func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
-                    cloned_stack[0], cloned_stack[1], 
-                    cloned_stack[2], cloned_stack[3],
-                    cloned_stack[4],
-                    cloned_stack[5], cloned_stack[6],
-                    cloned_stack[7], cloned_stack[8]);
+                if (!pre_texture_replay_call("dynamic E8 form", [&]() {
+                        func((uint32_t)size.x, (uint32_t)size.y, 2, ctx.r9,
+                            cloned_stack[0], cloned_stack[1],
+                            cloned_stack[2], cloned_stack[3],
+                            cloned_stack[4],
+                            cloned_stack[5], cloned_stack[6],
+                            cloned_stack[7], cloned_stack[8]);
+                    }))
+                {
+                    SPDLOG_ERROR("[PreTextureHook] Duplicate UI texture create (dynamic E8 form) was skipped or faulted; no dedicated UI texture");
+                    out.texture = nullptr;
+                }
 
                 if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
                     SPDLOG_INFO("Had to set texture hook ref in pre texture hook!");
@@ -42434,6 +43711,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         SPDLOG_ERROR("Failed to create UI texture!");
     } else {
         SPDLOG_INFO("Created UI texture at {:x}", (uintptr_t)out.texture);
+        SPDLOG_INFO("[UI-DIAG] UI texture requested size={}x{}", (uint32_t)size.x, (uint32_t)size.y);
         ue51_note_ui_created(out.texture, (uint32_t)size.x, (uint32_t)size.y);
     }
 
@@ -42607,6 +43885,14 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     texture_source = "RAX";
                 } else {
                     SPDLOG_ERROR(" RAX is bad! Can't get texture!");
+
+                    if (profile_overrides().rt_diagnostics) {
+                        SPDLOG_INFO("[RTDiag] post hook: rax={:x} rcx={:x} rdx={:x} r8={:x} r9={:x} hook_ref={:x}",
+                            ctx.rax, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9, (uintptr_t)rtm->texture_hook_ref);
+                        rtdiag_hex_dump("post hook rax", ctx.rax, 0x40);
+                        rtdiag_hex_dump("post hook hook_ref", (uintptr_t)rtm->texture_hook_ref, 0x40);
+                        rtdiag_hex_dump("post hook weird E8 slot", g_diag_weird_e8_slot.load(), 0x40);
+                    }
                 }
             }
         }
@@ -42676,6 +43962,67 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                             trollheim ? "TrollheimDemo" : subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
                             reinterpret_cast<uintptr_t>(texture), desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));
                     }
+                }
+            }
+        }
+    }
+
+    // Generic UE5.7 D3D12 scene-target recovery (first needed for PDPS). It runs only after every
+    // per-game recovery above and only if the texture is still null, so a game that already gets
+    // a target is never affected. On such builds the finalize hook's output ref stays null while the
+    // register arguments still hold the real VR-sized scene texture, which was only ever offered as a
+    // UI candidate and rejected for its size. A candidate is adopted only if its D3D12 resource is a
+    // 2D render target (not depth) that exactly matches the VR scene extent.
+    {
+        const bool pdps_game = pdps_is_current_game();
+
+        if (texture == nullptr && g_framework->is_dx12() && is_ue_5_7_or_newer() &&
+            (pdps_game || (!is_known_profile_game() && scene_target_fallback_enabled())))
+        {
+            const char* const fallback_tag = pdps_game ? "[PDPS][UE5.7][SceneTarget]" : "[Generic][UE5.7][SceneTarget]";
+            const auto fallback_vr = VR::get();
+
+            if (fallback_vr != nullptr) {
+                for (const auto& candidate : {
+                        std::pair{ctx.r8, "R8"},
+                        std::pair{ctx.rdx, "RDX"},
+                        std::pair{ctx.rcx, "RCX"},
+                        std::pair{ctx.r9, "R9"},
+                        std::pair{ctx.rax, "RAX"},
+                    })
+                {
+                    const auto recovered = recover_texture_from_ref(candidate.first, candidate.second);
+
+                    if (recovered == nullptr || recovered == rtm->get_dedicated_ui_target()) {
+                        continue;
+                    }
+
+                    const auto native = (ID3D12Resource*)recovered->get_native_resource();
+
+                    if (native == nullptr || IsBadReadPtr(native, sizeof(void*))) {
+                        continue;
+                    }
+
+                    const auto desc = native->GetDesc();
+                    const uint64_t hmd_w = fallback_vr->get_hmd_width();
+                    const uint64_t hmd_h = fallback_vr->get_hmd_height();
+
+                    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        desc.Height == hmd_h &&
+                        (desc.Width == hmd_w * 2 || desc.Width == hmd_w) &&
+                        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)
+                    {
+                        texture = recovered;
+                        texture_source = candidate.second;
+                        SPDLOG_WARN("{} Adopted scene render target {:x} [{}x{} fmt={}] from {}",
+                            fallback_tag, (uintptr_t)recovered, desc.Width, desc.Height, (uint32_t)desc.Format, candidate.second);
+                        break;
+                    }
+
+                    SPDLOG_INFO_EVERY_N_SEC(2,
+                        "{} Rejected {} candidate {:x} [{}x{}], expected VR scene [{}x{}]",
+                        fallback_tag, candidate.second, (uintptr_t)recovered, desc.Width, desc.Height, hmd_w * 2, hmd_h);
                 }
             }
         }
@@ -43419,27 +44766,35 @@ void VRRenderTargetManager_Base::service_ue58_ui_initialization(uevr::ue58_ui::S
             ready_texture = reinterpret_cast<FRHITexture2D*>(validated->identity.rhi_texture);
         } else {
             // Unrecognized custom layouts retain their existing discovery path.
-            if (!sdk::UTexture::update_render_resource_offset_texture2d(owner.texture)) {
-                retry("UTexture resource offset is not ready");
-                return;
+            if (is_ue58_dx11_dedicated_ui_backend()) {
+                ready_texture = ue58_dx11_get_owned_ui_rhi_texture(owner.texture.get());
+                if (ready_texture == nullptr) {
+                    retry("UE5.8 DX11 TextureRHI field is not ready");
+                    return;
+                }
+            } else {
+                if (!sdk::UTexture::update_render_resource_offset_texture2d(owner.texture)) {
+                    retry("UTexture resource offset is not ready");
+                    return;
+                }
+                auto* resource = (sdk::FTextureRenderTargetResource*)owner.texture->get_resource();
+                if (resource == nullptr || !sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(resource)) {
+                    retry("render resource is not ready");
+                    return;
+                }
+                auto* render_target = resource->as_render_target();
+                if (render_target == nullptr) {
+                    retry("FRenderTarget is not ready");
+                    return;
+                }
+                sdk::FRenderTarget::update_offsets(render_target);
+                auto** texture = render_target->get_render_target_texture();
+                if (texture == nullptr || *texture == nullptr || IsBadReadPtr(*texture, sizeof(void*))) {
+                    retry("RHI texture is not ready");
+                    return;
+                }
+                ready_texture = *texture;
             }
-            auto* resource = (sdk::FTextureRenderTargetResource*)owner.texture->get_resource();
-            if (resource == nullptr || !sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(resource)) {
-                retry("render resource is not ready");
-                return;
-            }
-            auto* render_target = resource->as_render_target();
-            if (render_target == nullptr) {
-                retry("FRenderTarget is not ready");
-                return;
-            }
-            sdk::FRenderTarget::update_offsets(render_target);
-            auto** texture = render_target->get_render_target_texture();
-            if (texture == nullptr || *texture == nullptr || IsBadReadPtr(*texture, sizeof(void*))) {
-                retry("RHI texture is not ready");
-                return;
-            }
-            ready_texture = *texture;
         }
         if (ue58_ui_initialization.publish(ticket, uevr::ue58_ui::now_ms(), [&] {
                 if (dedicated_ui_width != ticket->width || dedicated_ui_height != ticket->height ||
@@ -44434,7 +45789,17 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
             // replace UWorld during travel, so keep the rooted UI object under
             // the persistent GameInstance instead of the retiring world.
             auto* world_context = (sdk::UObject*)world;
-            if (swgr_ue574_dx12_runtime() || uevr::nascar::is_target() || everspace2_is_current_game() ||
+            // [Fipetopia] Pressing Start travels MainMenu -> FipetWorld; UE then marks the old world's inner objects
+            // as garbage and asserts !IsRooted() on our rooted UI texture (crash seen in its CrashContext).
+            // Games that enabled the Slate redirect through profile_overrides.txt get the same protection.
+            // From Another World (UE5.6.1) crashed with the same assertion on world travel.
+            const auto& ui_outer_override = profile_overrides().persistent_ui_outer;
+            const bool persistent_ui_outer_required = ui_outer_override.has_value()
+                ? *ui_outer_override
+                : (fipetopia_is_current_game() || from_another_world_ue56_is_current_game() ||
+                   (supports_ue55_dedicated_ui_target_for_current_game() && !supports_ue55_dedicated_ui_target_builtin()));
+            if (persistent_ui_outer_required ||
+                swgr_ue574_dx12_runtime() || uevr::nascar::is_target() || everspace2_is_current_game() ||
                 stalker2_uses_ue55_draw_windows_array_layout() ||
                 pokemon_emerald_is_current_game() ||
                 sw_zero_company_ue56_is_current_game() ||
@@ -44477,6 +45842,10 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                         SPDLOG_INFO_EVERY_N_SEC(
                             2,
                             "[DeadIsland2][UE4.25][SlateUI] Delaying dedicated UI creation until the persistent GameInstance is ready");
+                    } else if (persistent_ui_outer_required) {
+                        SPDLOG_INFO_EVERY_N_SEC(
+                            2,
+                            "[SlateUI] Delaying dedicated UI creation until the persistent GameInstance is ready (travel-safe outer)");
                     } else {
                         SPDLOG_INFO_EVERY_N_SEC(
                             2,
@@ -44649,6 +46018,11 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                                 return false;
                             }
                             ready_texture = validated->rhi_texture;
+                        } else if (is_ue58_dx11_dedicated_ui_backend()) {
+                            ready_texture = ue58_dx11_get_owned_ui_rhi_texture(tgt.get());
+                            if (ready_texture == nullptr) {
+                                return false;
+                            }
                         } else {
                             if (!sdk::UTexture::update_render_resource_offset_texture2d(tgt)) {
                                 return false;
@@ -44690,11 +46064,23 @@ bool VRRenderTargetManager_Base::create_dedicated_ui_texture() {
                                 width,
                                 height))
                         {
+                            D3D11_TEXTURE2D_DESC rejected_desc{};
+                            void* rejected_native{};
+                            const bool rejected_desc_readable = ue58_dx11_try_get_rhi_texture_desc(
+                                ready_texture, rejected_desc, &rejected_native);
                             SPDLOG_ERROR(
-                                "[UE5.8][DX11][SlateUI] Rejecting generation {} because its native UI texture failed validation [{}x{}]",
+                                "[UE5.8][DX11][SlateUI] Rejecting generation {} because its native UI texture failed validation: expected=[{}x{}] readable={} native={:x} actual=[{}x{}] format={} array={} samples={} bind_flags=0x{:x}",
                                 generation,
                                 width,
-                                height);
+                                height,
+                                rejected_desc_readable,
+                                (uintptr_t)rejected_native,
+                                rejected_desc.Width,
+                                rejected_desc.Height,
+                                (uint32_t)rejected_desc.Format,
+                                rejected_desc.ArraySize,
+                                rejected_desc.SampleDesc.Count,
+                                rejected_desc.BindFlags);
                             GameThreadWorker::get().enqueue([this, generation]() -> void {
                                 if (!this->is_dedicated_ui_generation_current(generation)) {
                                     return;
@@ -44990,7 +46376,19 @@ void VRRenderTargetManager_Base::ensure_dedicated_ui_target(uintptr_t command_li
                 5,
                 "[Stalker2][UE5.5][SlateUI] Dedicated UI UObject is alive but its exact render resource is not ready");
         } else
-        if (sdk::UTexture::update_render_resource_offset_texture2d(dedicated_ui_texture)) {
+        if (is_ue58_dx11_dedicated_ui_backend()) {
+            auto* const rhi_texture = ue58_dx11_get_owned_ui_rhi_texture(dedicated_ui_texture.get());
+            if (rhi_texture != nullptr) {
+                FRHITexture2D::set_vtable(*(void**)rhi_texture);
+                if (ue58_dx11_validate_dedicated_ui_target(
+                        this, rhi_texture, dedicated_ui_width, dedicated_ui_height))
+                {
+                    set_dedicated_ui_target(rhi_texture, dedicated_ui_width, dedicated_ui_height);
+                    get_fallback_ui_target_ref() = nullptr;
+                    return;
+                }
+            }
+        } else if (sdk::UTexture::update_render_resource_offset_texture2d(dedicated_ui_texture)) {
             if (auto* rsrc = (sdk::FTextureRenderTargetResource*)dedicated_ui_texture->get_resource(); rsrc != nullptr) {
                 const bool updated_vtable_offset = sdk::FTextureRenderTargetResource::update_render_target_vtable_offset(rsrc);
                 auto* frt = updated_vtable_offset ? rsrc->as_render_target() : nullptr;
@@ -46775,6 +48173,22 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                 && utility::scan(fn, ue57_desc_copy_scan_size, "48 83 C2 38").has_value();
         };
 
+        // A tiny "constructor-like" thunk: Object* f(Object* this, bool b) { helper(this, b); return this; }.
+        // In UE4.26 D3D11 (SorceressTale) the first E8 call after AllocateRenderTargetTexture is such a
+        // stack-object constructor, not RHICreateTargetableShaderResource2D. Hooking it with the texture-create
+        // ABI crashes the game or never yields a texture, so the scan must skip it and keep looking.
+        auto is_stack_object_constructor_thunk = [](uintptr_t fn) {
+            constexpr size_t thunk_size = 0x1a;
+
+            if (fn == 0 || !is_executable_process_range(fn, thunk_size)) {
+                return false;
+            }
+
+            const auto match = utility::scan(fn, thunk_size,
+                "40 53 48 83 EC 20 0F B6 D2 48 8B D9 E8 ? ? ? ? 48 8B C3 48 83 C4 20 5B C3");
+            return match.has_value() && *match == fn;
+        };
+
         auto is_ue56_stack_scope_constructor_call = [](uintptr_t callsite) {
             if (!is_ue_5_6_dx12_backend() ||
                 callsite < 0x20 ||
@@ -47074,6 +48488,9 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                             SPDLOG_INFO("[BufferedRT] Rejected FName constructor {:x}; validated RHI allocator call {:x} slot={:x}",
                                 fn, recovered->callsite, recovered->vtable_offset);
                             return false;
+                        } else if (is_stack_object_constructor_thunk(fn)) {
+                            SPDLOG_INFO("Skipping stack-object constructor thunk {:x} at {:x}; continuing to the real texture-create call", fn, ip);
+                            next_call_is_not_the_right_one = true;
                         } else if (is_ue56_stack_scope_constructor_call(ip)) {
                             // This UE5.6 LLM/scope constructor sits immediately
                             // after AllocateRenderTargetTexture. Hooking it with
