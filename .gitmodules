@@ -10,4 +10,4 @@
 [submodule "dependencies/submodules/UESDK"]
 	path = dependencies/submodules/UESDK
 	url = https://github.com/Termulator/UESDK.git
-	branch = ue57performance
+	branch = joey-base-with-my-fixes
