@@ -19,6 +19,8 @@
 #include <vector>
 
 #include <sdk/Math.hpp>
+#include <sdk/EngineVersion.hpp>
+#include <sdk/UE6Contracts.hpp>
 
 #include "vr/runtimes/OpenVR.hpp"
 #include "vr/runtimes/OpenXR.hpp"
@@ -516,13 +518,29 @@ public:
                !is_using_afr();
     }
 
-    bool is_using_synchronized_afr() const {
+    bool is_openvr_native_layer_mode() const {
+        const auto* runtime = get_runtime();
+        return runtime && runtime->is_openvr() && runtime->loaded && !m_disable_overlay && is_using_native_stereo() &&
+            !is_using_2d_screen() && !is_stereo_emulation_enabled() && !is_splitscreen_compatibility_enabled();
+    }
+    bool wants_dispatch_openvr_movie() const;
+
+    bool requests_synced_draw() const {
         return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED ||
                (m_extreme_compat_mode->value() && m_rendering_method->value() == RenderingMethod::NATIVE_STEREO);
     }
 
+    bool supports_synced_draw() const {
+        return sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major) ||
+            (m_fake_stereo_hook && m_fake_stereo_hook->ue6_direct_redraw_ready());
+    }
+
+    bool is_using_synchronized_afr() const {
+        return requests_synced_draw() && supports_synced_draw();
+    }
+
     bool is_using_strict_synchronized_afr() const {
-        return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED;
+        return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED && supports_synced_draw();
     }
 
     bool is_nascar_code_preserving_mode() const {
@@ -652,6 +670,7 @@ public:
     }
 
     bool is_splitscreen_compatibility_enabled() const {
+        if (!sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major)) { return false; }
         if (uevr::nascar::is_target()) { return false; }
         return m_splitscreen_compatibility_mode->value();
     }
@@ -666,6 +685,8 @@ public:
     }
 
     bool is_native_stereo_fix_enabled() const {
+        if (sdk::get_engine_version().major == 6 &&
+            (!m_fake_stereo_hook || !m_fake_stereo_hook->ue6_native_fix_supported())) { return false; }
         if (uevr::nascar::is_target()) {
             return is_nascar_native_stereo_fix_requested() && m_fake_stereo_hook && m_fake_stereo_hook->is_nascar_native_ready();
         }
@@ -690,12 +711,23 @@ public:
         return m_native_stereo_fix_preserve_secondary_pass->value();
     }
 
+    bool native_stereo_fix_page_checks_requested() const {
+        return m_native_stereo_fix_page_checks.value();
+    }
+    bool native_rhi_command_page_checks_requested() const {
+        return m_native_rhi_command_page_checks.value();
+    }
+    bool can_use_native_rhi_command_page_checks() const;
+    void draw_native_rhi_command_page_checks();
+
     bool is_native_stereo_fix_texture_array_submit_enabled() const;
     bool is_native_stereo_array_ready() const;
 
     bool is_stalker2_native_fix_experiment_enabled() const;
+    bool is_stalker2_openvr_pair_experiment_enabled() const;
     bool is_stalker2_sharpen_priority_enabled() const {
-        return m_stalker2_sharpen_priority->value() && is_stalker2_native_fix_experiment_enabled();
+        return m_stalker2_sharpen_priority->value() &&
+            (is_stalker2_native_fix_experiment_enabled() || is_stalker2_openvr_pair_experiment_enabled());
     }
 
     bool is_native_stereo_fix_async_openxr_wait_enabled() const {
@@ -749,11 +781,15 @@ public:
             m_is_d3d12 &&
             runtime != nullptr &&
             runtime->ready() &&
-            runtime->is_openxr() &&
+            (runtime->is_openxr() || (runtime->is_openvr() &&
+                !is_extreme_compatibility_mode_enabled() && !is_splitscreen_compatibility_enabled() &&
+                !is_stereo_emulation_enabled() && !is_sceneview_compatibility_enabled())) &&
             is_hmd_active() &&
             is_using_strict_synchronized_afr() &&
             !is_using_2d_screen();
     }
+
+    bool wants_dune_openvr_world_off_menu() const;
 
     bool is_dune_native_dual_view_probe_enabled() const {
         const auto runtime = get_runtime();
@@ -761,7 +797,9 @@ public:
             m_is_d3d12 &&
             runtime != nullptr &&
             runtime->ready() &&
-            runtime->is_openxr() &&
+            (runtime->is_openxr() || (runtime->is_openvr() &&
+                !is_extreme_compatibility_mode_enabled() && !is_splitscreen_compatibility_enabled() &&
+                !is_stereo_emulation_enabled() && !is_sceneview_compatibility_enabled())) &&
             is_hmd_active() &&
             m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
             !is_using_afr() &&
@@ -1607,6 +1645,8 @@ private:
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
+    ModAtomicToggle m_native_stereo_fix_page_checks{generate_name("NativeStereoFixPageChecks"), false};
+    ModAtomicToggle m_native_rhi_command_page_checks{generate_name("NativeRHICommandPageChecks"), false};
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
     const ModToggle::Ptr m_native_stereo_fix_async_openxr_wait{ ModToggle::create(generate_name("NativeStereoFixAsyncOpenXRWait"), false) };
     const ModToggle::Ptr m_native_openxr_wait_only{ ModToggle::create(generate_name("NativeOpenXRAsyncWaitOnly"), uevr::openxr_wait::default_enabled) };
@@ -1645,6 +1685,7 @@ private:
     const ModToggle::Ptr m_compatibility_daysgone_gbuffer_safe_mode{ ModToggle::create(generate_name("Compatibility_DaysGoneGBufferSafeMode"), false, true) };
     const ModToggle::Ptr m_compatibility_everspace2_remove_cinematic_bars{ ModToggle::create(generate_name("Compatibility_Everspace2RemoveCinematicBars"), false, true) };
     const ModToggle::Ptr m_compatibility_dune_true_stereo{ ModToggle::create(generate_name("Compatibility_DuneTrueStereo"), false, true) };
+    const ModToggle::Ptr m_compatibility_dune_openvr_world_off_menu{ ModToggle::create(generate_name("Compatibility_DuneOpenVRWorldOffMenu"), false, true) };
     const ModToggle::Ptr m_compatibility_dune_native_dual_view_probe{ ModToggle::create(generate_name("Compatibility_DuneNativeDualViewProbe"), false, true) };
 
     struct Fullscreen16x9CameraCompatState {
@@ -1936,6 +1977,8 @@ public:
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
+            m_native_stereo_fix_page_checks,
+            m_native_rhi_command_page_checks,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
             *m_native_openxr_wait_only,
@@ -1966,6 +2009,7 @@ public:
             *m_compatibility_daysgone_gbuffer_safe_mode,
             *m_compatibility_everspace2_remove_cinematic_bars,
             *m_compatibility_dune_true_stereo,
+            *m_compatibility_dune_openvr_world_off_menu,
             *m_compatibility_dune_native_dual_view_probe,
             *m_sceneview_compatibility_mode,
             *m_keybind_recenter,

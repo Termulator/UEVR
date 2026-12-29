@@ -45,10 +45,12 @@ struct Binding;
 #include "HellraiserCaptureLayout.hpp"
 #include "utility/BufferedRTTextureCall.hpp"
 #include "Subnautica2BetaRenderTarget.hpp"
+#include "DuneWorldOffMenu.hpp"
 #include "StupidNeverDiesUI.hpp"
 #include "NativeFrameDiagnostics.hpp"
 #include "ParadoxDriveRHI.hpp"
 #include "Stalker2NativePolicy.hpp"
+#include "OpenVRPoseIdentity.hpp"
 #include "UE57SlateSymbols.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 
@@ -343,6 +345,7 @@ public:
     };
     std::optional<MibHudTarget> try_retain_mib_hud_target(uint32_t width, uint32_t height, const char*& reason);
     bool try_get_pre57_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
+    bool try_get_ue60_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
     bool try_get_sw_zero_company_pinned_ui_resource(FRHITexture2D* rt, ID3D12Resource*& native) const;
     void inherit_dedicated_ui_state_from(VRRenderTargetManager_Base& source, const char* reason);
     void request_dedicated_ui_target(uint32_t width, uint32_t height);
@@ -527,7 +530,7 @@ protected:
     uintptr_t texture_finalize_func{0};
     uintptr_t texture_extract_func{0};
     uintptr_t texture_finalize_callsite{0};
-    std::optional<uevr::subnautica2_beta::FinalizeOutput> subnautica2_beta_finalize_output;
+    std::optional<uevr::subnautica2_beta::FinalizeOutput> ue57_scene_finalize_output;
     std::atomic_uintptr_t subnautica2_portable_scene_rhi{};
     uintptr_t texture_extract_callsite{0};
 
@@ -917,6 +920,7 @@ public:
         uint32_t right_pass{};
         uevr::stalker2_native::Key stalker_key{};
         std::array<XrView, 2> stalker_views{};
+        std::optional<uevr::openvr_pose::StereoSnapshot> stalker_openvr_pose;
         bool stalker_pose_valid{};
         uint32_t stalker_pose_frame{};
         // Observation only; never used to accept a packet or retime a frame.
@@ -1001,11 +1005,18 @@ public:
             m_daysgone_slate_native_ui_target.load() != 0;
     }
 
-    void note_daysgone_ahud_overlay_submitted();
+    uintptr_t get_daysgone_openvr_ahud_source() const;
+    std::optional<uevr::dune_menu::Observation> get_dune_openvr_menu_observation();
+    void note_daysgone_ahud_overlay_submitted(uintptr_t openvr_source = 0);
 
-    void reset_daysgone_ahud_overlay_readiness() {
+    void invalidate_daysgone_ahud_submission() {
         m_daysgone_ahud_overlay_ready.store(false, std::memory_order_release);
         m_daysgone_ahud_overlay_last_submit_frame.store(0, std::memory_order_relaxed);
+        m_daysgone_openvr_ahud_submitted_source.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_daysgone_ahud_overlay_readiness() {
+        invalidate_daysgone_ahud_submission();
         m_daysgone_slate_consumer_target_frame.store(0, std::memory_order_relaxed);
     }
 
@@ -1152,6 +1163,11 @@ public:
     }
 
     bool is_in_viewport_client_draw() const;
+    bool ue6_native_fix_supported() const;
+
+    bool ue6_direct_redraw_ready() const {
+        return m_ue6_direct_return.load(std::memory_order_acquire) != 0;
+    }
 
     bool is_ignoring_next_viewport_draw() const {
         return m_ignore_next_viewport_draw;
@@ -1826,6 +1842,8 @@ private:
     std::atomic<uint32_t> m_daysgone_slate_consumer_target_frame{0};
     std::atomic_bool m_daysgone_ahud_overlay_ready{false};
     std::atomic<uint32_t> m_daysgone_ahud_overlay_last_submit_frame{0};
+    std::atomic_uintptr_t m_daysgone_openvr_ahud_submitted_source{};
+    std::atomic_uintptr_t m_daysgone_openvr_ahud_observed_source{};
     std::atomic<uint64_t> m_daysgone_bend_taa_composite_seen{0};
     std::atomic<uint64_t> m_daysgone_bend_taa_composite_crop_suppressed{0};
     std::atomic<uint64_t> m_daysgone_bend_taa_slate_consumer_seen{0};
@@ -1931,6 +1949,7 @@ private:
     bool m_wants_texture_recreation{false};
     bool m_has_view_extension_hook{false};
     bool m_has_game_viewport_client_draw_hook{false};
+    std::atomic_uintptr_t m_ue6_direct_return{0};
     std::atomic_bool m_game_viewport_client_draw_observed{false};
     std::atomic_bool m_bodycam_scene_target_rebuild_requested{false};
     bool m_attempted_hook_bodycam_scene_viewport_init_rhi{false};

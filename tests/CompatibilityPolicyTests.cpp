@@ -30,6 +30,8 @@
 #include "PhantomBladeZeroUITests.hpp"
 #include "Subnautica2BetaRenderTargetTests.hpp"
 #include "Subnautica2BetaSlateTests.hpp"
+#include "TrollheimRenderTargetTests.hpp"
+#include "DuneOpenVRMenuTests.hpp"
 #include "CVarExistingPriorityTests.hpp"
 #include "B1RendererTests.hpp"
 #include "StellarBladeSlateTests.hpp"
@@ -209,12 +211,14 @@ void test_scene_view_layouts() {
         "UE5.6 patch versions must select the UE5.6/5.7 layout");
     expect(classify_engine_version_string(L"5.8.2") == FSceneViewInitLayout::UE58,
         "UE5.8 patch versions must select the validated UE5.8 layout");
+    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
+        "UE5.9 retains its independently reviewed initializer");
+    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 string detection uses its explicit layout");
+    expect(classify_engine_version_string(L"6.1") == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor string detection fails closed");
     expect(classify_engine_version_string(L"5.8.4") == FSceneViewInitLayout::UE58,
         "source-reviewed UE5.8.4 retains the UE5.8 view-init layout");
-    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
-        "UE5.9 string detection selects its separate reviewed initializer prefix");
-    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 string detection must fail closed");
     expect(!classify_engine_version_string(L"5.5.4").has_value(),
         "pre-UE5.6 string detection must retain the file-version fallback");
 
@@ -246,8 +250,10 @@ void test_scene_view_layouts() {
         "UE5.8 must use the skylight-scale layout");
     expect(classify_engine_version(5, 10) == FSceneViewInitLayout::UnsupportedNewer,
         "unknown future UE5 layouts must fail closed");
-    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 layouts must fail closed until validated");
+    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 layout is explicit, not a UE5 alias");
+    expect(classify_engine_version(6, 1) == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor layout fails closed");
 
     expect(world_to_meters_delta(FSceneViewInitLayout::UE4_8_UE4_15) == 4,
         "UE4.8-4.15 WorldToMeters must immediately follow StereoPass");
@@ -2672,6 +2678,7 @@ void test_ktjl_hook_contracts() {
 #include "ParadoxDriveRHITests.hpp"
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
+#include "GalacticRacerOpenVRUITests.hpp"
 
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
@@ -2713,6 +2720,7 @@ int main(int argc, char** argv) {
     test_goweday_native_family();
     test_goweday_native_rects();
     test_swgr_render_targets();
+    test_swgr_openvr_ui();
     test_swgr_rhi_command_root();
     test_swgr_panini();
     if (argc == 3 && std::string_view{argv[1]} == "--swgr-panini-image") { test_swgr_panini_image(argv[2]); }
@@ -2763,6 +2771,8 @@ int main(int argc, char** argv) {
     test_sw_zero_company_binary_revisions();
     test_subnautica2_beta_render_target(expect);
     test_subnautica2_beta_slate(expect);
+    test_trollheim_render_target(expect);
+    test_dune_openvr_menu(expect);
 
     if (failures != 0) {
         std::cerr << failures << " compatibility policy test(s) failed\n";
