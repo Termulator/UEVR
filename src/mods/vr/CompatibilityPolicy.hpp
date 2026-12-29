@@ -141,6 +141,11 @@ struct UE58SyntheticUICreationInputs {
     bool packed_scene_target_valid{};
 };
 
+// Set by sdk::get_file_version_info when the exe only reports the game's own
+// version, so the engine's hotfix number is unknown. The Slate route still has
+// to prove its callsites, extents and texture ownership at runtime.
+inline constexpr uint16_t unknown_engine_patch = 0xFFFF;
+
 constexpr bool is_validated_ue58_slate_source_version(
     uint32_t file_version_ms,
     uint32_t file_version_ls) noexcept {
@@ -148,7 +153,7 @@ constexpr bool is_validated_ue58_slate_source_version(
     const auto minor = static_cast<uint16_t>(file_version_ms & 0xffffu);
     const auto patch = static_cast<uint16_t>(file_version_ls >> 16);
 
-    return major == 5 && minor == 8 && patch <= 4;
+    return major == 5 && minor == 8 && (patch <= 4 || patch == unknown_engine_patch);
 }
 
 constexpr bool is_validated_modern_slate_source_version(uint32_t ms, uint32_t ls) noexcept {
