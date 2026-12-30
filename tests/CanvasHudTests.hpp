@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "mods/vr/CanvasHud.hpp"
@@ -20,6 +21,40 @@ void run(Expect&& expect) {
         const auto expected = mode == 2 ? 11 : mode == 12 ? 13 : mode;
         expect(layer_blend(mode) == expected, "only modes with an alpha-writing equivalent are converted");
     }
+
+    // Values logged by the game: menu, on foot (12.5% safe zone), first frame after a resize.
+    constexpr Extent window{1920, 1080}, eye{1280, 1400};
+    constexpr Rect area{0, 0, 1920, 1080}, view{0, 0, 1280, 1400};
+    using Padding = std::array<int32_t, 4>;
+    constexpr Padding zone{160, 175, 160, 175};
+    expect(owns_primary_view(window, eye, area, {}, view, eye, eye, {}), "the menu canvas covers the whole eye");
+    expect(owns_primary_view(window, eye, area, {}, view, {960, 1050}, eye, zone), "a safe-zone canvas is accepted");
+    expect(owns_primary_view(window, eye, area, {}, {0, 0, 1280, 1080}, {1280, 1080}, {1280, 1080}, {}) &&
+        owns_primary_view(window, eye, area, {}, {0, 340, 1280, 1060}, {1280, 720}, {1280, 720}, {}),
+        "a view smaller than the eye is accepted");
+    expect(!owns_primary_view(window, eye, area, {}, view, {960, 1050}, eye, {}) &&
+        !owns_primary_view(window, eye, area, {}, view, {900, 1050}, eye, zone) &&
+        !owns_primary_view(window, eye, area, {}, view, {960, 1050}, eye, {-160, 175, 480, 175}),
+        "a size that the padding does not explain is rejected");
+    expect(!owns_primary_view(window, eye, area, {}, {1280, 0, 2560, 1400}, eye, eye, {}) &&
+        !owns_primary_view(window, eye, {0, 0, 2560, 1400}, {}, view, eye, eye, {}) &&
+        !owns_primary_view(window, eye, area, {0, 40, 1920, 1080}, view, eye, eye, {}),
+        "right-eye, eye-sized and clipped canvases are rejected");
+
+    std::array<Transform, 3> stack{};
+    for (auto& entry : stack) {
+        entry.matrix = {2.0 / 1920, 0, 0, 0, 0, -2.0 / 1080, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
+    }
+    stack[2].matrix[12] += 160 * 2.0 / 1920;
+    stack[2].matrix[13] -= 175 * 2.0 / 1080;
+    expect(only_offsets_window(std::span{stack}.first(2), window) && only_offsets_window(stack, window),
+        "the view origin and safe zone are plain offsets");
+    expect(!only_offsets_window(std::span{stack}.first(1), window) && !only_offsets_window({}, window),
+        "an incomplete transform stack is rejected");
+    auto scaled = stack;
+    scaled[2].matrix[0] *= 0.75;
+    expect(!only_offsets_window(scaled, window) && !only_offsets_window(stack, eye),
+        "scaled and differently sized projections are rejected");
 
     using Bytes = std::vector<std::byte>;
     const auto put = [](Bytes& block, size_t offset, const auto& value) {

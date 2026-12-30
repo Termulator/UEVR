@@ -1,8 +1,13 @@
 #pragma once
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
+
+#include "MibChaseHud.hpp"
 
 // Moves an AHUD that draws through FCanvas from the left eye of the scene
 // target to the dedicated UI layer. UE draws the player's HUD once, into the
@@ -60,6 +65,59 @@ struct Layout {
     uintptr_t set_root_flags{};
     uintptr_t clear_root_flags{};
 };
+
+using mib_chase_hud::Extent;
+using mib_chase_hud::Rect;
+
+// FCanvas::FTransformEntry
+struct Transform {
+    mib_chase_hud::Matrix matrix{};
+    uint32_t crc{};
+    uint32_t reserved[3]{};
+};
+static_assert(sizeof(Transform) == 0x90);
+inline constexpr size_t max_transforms = 3; // Window, view origin, optional safe zone.
+
+// The HUD canvas covers the primary view, minus UCanvas's safe-zone padding.
+// A view can be smaller than the eye (camera aspect, first frame after resize).
+constexpr bool owns_primary_view(Extent window, Extent eye, Rect canvas_rect, Rect scissor, Rect view,
+    Extent size, Extent unsafe_size, const std::array<int32_t, 4>& padding) noexcept
+{
+    const Rect target{0, 0, window.width, window.height};
+    if (!window.valid() || !eye.valid() || canvas_rect != target || (scissor != Rect{} && scissor != target) ||
+        view.left < 0 || view.top < 0 || view.right > eye.width || view.bottom > eye.height ||
+        view.right <= view.left || view.bottom <= view.top)
+    {
+        return false;
+    }
+    bool padded{};
+    for (const auto pad : padding) {
+        if (pad < 0 || pad > 16384) { return false; }
+        padded |= pad != 0;
+    }
+    // The engine clamps padding against the view, so its sum is only an upper bound.
+    return unsafe_size == Extent{view.right - view.left, view.bottom - view.top} && unsafe_size.valid() &&
+        size.valid() && (size == unsafe_size || (padded &&
+            size.width >= unsafe_size.width - padding[0] - padding[2] && size.width <= unsafe_size.width &&
+            size.height >= unsafe_size.height - padding[1] - padding[3] && size.height <= unsafe_size.height));
+}
+
+// Every entry must be the window projection, differing only by a 2D offset.
+inline bool only_offsets_window(std::span<const Transform> transforms, Extent window) noexcept {
+    if (transforms.size() < 2 || transforms.size() > max_transforms ||
+        !mib_chase_hud::window_projection(transforms[0].matrix, transforms[0].matrix, window))
+    {
+        return false;
+    }
+    for (const auto& transform : transforms.subspan(1)) {
+        auto matrix = transform.matrix;
+        if (!std::isfinite(matrix[12]) || !std::isfinite(matrix[13])) { return false; }
+        matrix[12] = transforms[0].matrix[12];
+        matrix[13] = transforms[0].matrix[13];
+        if (!mib_chase_hud::window_projection(transforms[0].matrix, matrix, window)) { return false; }
+    }
+    return true;
+}
 
 // The translucent canvas modes keep destination alpha, which is right for an
 // opaque scene but leaves a transparent UI layer invisible. These are the

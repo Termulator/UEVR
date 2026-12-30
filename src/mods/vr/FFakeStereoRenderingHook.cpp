@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -23660,6 +23661,7 @@ std::unordered_map<uintptr_t, std::unique_ptr<PointerHook>> canvas_hud_hooks{};
 thread_local MibHudDraw* canvas_hud_draw{};
 
 void canvas_hud_post_render_hook(void* hud) {
+    namespace hud_layer = uevr::canvas_hud;
     const auto call_original = [&] {
         uintptr_t table{};
         std::memcpy(&table, hud, sizeof(table));
@@ -23684,7 +23686,7 @@ void canvas_hud_post_render_hook(void* hud) {
     const auto scene_canvas = reinterpret_cast<uintptr_t>(draw->canvas);
     const auto scene_target = reinterpret_cast<uintptr_t>(draw->viewport);
     uintptr_t canvas{}, owner_canvas{}, view{};
-    std::array<std::byte, 0x90> ui{};
+    std::array<std::byte, 0xa0> ui{};
     std::array<std::byte, 0xd0> render{};
     if (!safe_read_value(reinterpret_cast<uintptr_t>(hud) + 0x2f8, canvas) || canvas == 0 ||
         !safe_read_value(canvas, ui) || !safe_read_value(canvas + 0x2e8, owner_canvas) || owner_canvas != scene_canvas ||
@@ -23713,31 +23715,40 @@ void canvas_hud_post_render_hook(void* hud) {
     const auto queued = mib_hud_field<int32_t, 0xc8>(render);
     const auto transforms = mib_hud_field<uintptr_t, 0x28>(render);
     const auto transform_count = mib_hud_field<int32_t, 0x30>(render);
+    const auto original_padding = mib_hud_field<std::array<int32_t, 4>, 0x90>(ui);
+    const auto original_unsafe_size = mib_hud_field<mib_hud::Extent, 0x88>(ui);
+    const auto original_parent_size = mib_hud_field<mib_hud::Extent, 0xa8>(render);
     mib_hud::Rect view_rect{};
-    mib_hud::Matrix bottom{}, top{};
-    const bool readable = safe_read_value(view + 0x3a0, view_rect) && transforms != 0 && transform_count == 2 &&
-        safe_read_value(transforms, bottom) && safe_read_value(transforms + 0x90, top);
+    using Transforms = std::array<hud_layer::Transform, hud_layer::max_transforms>;
+    Transforms original_transforms{};
+    bool readable = safe_read_value(view + 0x3a0, view_rect) && transforms != 0 &&
+        transform_count >= 2 && transform_count <= static_cast<int32_t>(hud_layer::max_transforms);
+    for (int32_t i = 0; readable && i < transform_count; ++i) {
+        readable = safe_read_value(transforms + i * sizeof(hud_layer::Transform), original_transforms[i]);
+    }
     const bool geometry = readable &&
-        mib_hud::can_redirect(window, original_size, eye, canvas_rect, scissor, view_rect, 0,
-            mib_hud_field<uintptr_t, 0x60>(render) != 0) &&
+        hud_layer::owns_primary_view(window, eye, canvas_rect, scissor, view_rect,
+            original_size, original_unsafe_size, original_padding) &&
+        mib_hud_field<uintptr_t, 0x60>(render) == 0 &&
         mib_hud_field<std::array<float, 2>, 0x28>(ui) == std::array<float, 2>{} &&
-        original_clip == std::array{static_cast<float>(eye.width), static_cast<float>(eye.height)} &&
-        mib_hud_field<mib_hud::Extent, 0x88>(ui) == original_size &&
-        mib_hud_field<mib_hud::Extent, 0xa8>(render) == original_size &&
-        mib_hud::window_projection(bottom, top, window);
+        original_clip == std::array{static_cast<float>(original_size.width), static_cast<float>(original_size.height)} &&
+        hud_layer::only_offsets_window(std::span{original_transforms}.first(readable ? transform_count : 0), window);
     const bool state = mib_hud_field<uintptr_t, 0x58>(render) == scene_target &&
         (mib_hud_field<uint32_t, 0x78>(render) & 3) == 3 && queued >= 0 &&
         mib_hud_field<uint8_t, 0x98>(render) == 1 && mib_hud_field<uint8_t, 0xa2>(render) == 1 &&
         mib_hud_field<uint8_t, 0xa3>(render) == 0 && mib_hud_field<int32_t, 0xb0>(render) == 0 &&
         mib_hud_field<int16_t, 0xb8>(render) == -1;
     if (!geometry || !state ||
+        !is_writable_process_range(transforms, transform_count * sizeof(hud_layer::Transform)) ||
         !is_writable_process_range(canvas, ui.size()) || !is_writable_process_range(scene_canvas, render.size()))
     {
         SPDLOG_INFO_EVERY_N_SEC(5,
-            "[CanvasHUD] Keeping the HUD in the scene: geometry={} state={} window={}x{} eye={}x{} canvas={}x{} clip={}x{} "
-            "rect=[{},{},{},{}] scissor=[{},{},{},{}] view=[{},{},{},{}] transforms={} queued={} target_is_viewport={} "
+            "[CanvasHUD] Keeping the HUD in the scene: geometry={} state={} window={}x{} eye={}x{} canvas={}x{} unsafe={}x{} parent={}x{} pad=[{},{},{},{}] "
+            "clip={}x{} rect=[{},{},{},{}] scissor=[{},{},{},{}] view=[{},{},{},{}] transforms={} queued={} target_is_viewport={} "
             "flags={:x} stereo={}/{} linear={} mode={} pass={}",
             geometry, state, window.width, window.height, eye.width, eye.height, original_size.width, original_size.height,
+            original_unsafe_size.width, original_unsafe_size.height, original_parent_size.width, original_parent_size.height,
+            original_padding[0], original_padding[1], original_padding[2], original_padding[3],
             original_clip[0], original_clip[1], canvas_rect.left, canvas_rect.top, canvas_rect.right, canvas_rect.bottom,
             scissor.left, scissor.top, scissor.right, scissor.bottom,
             view_rect.left, view_rect.top, view_rect.right, view_rect.bottom, transform_count, queued,
@@ -23772,18 +23783,34 @@ void canvas_hud_post_render_hook(void* hud) {
         std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
     };
     utility::ScopeGuard restore{[&] {
+        // The HUD can grow the stack, so its storage may have moved.
+        uintptr_t current{};
+        int32_t count{};
+        if (safe_read_value(scene_canvas + 0x28, current) && safe_read_value(scene_canvas + 0x30, count) &&
+            current != 0 && count >= transform_count &&
+            is_writable_process_range(current, transform_count * sizeof(hud_layer::Transform)))
+        {
+            std::memcpy(reinterpret_cast<void*>(current), original_transforms.data(),
+                transform_count * sizeof(hud_layer::Transform));
+        }
         write(canvas + 0x30, original_clip);
         write(canvas + 0x40, original_size);
-        write(canvas + 0x88, original_size);
+        write(canvas + 0x88, original_unsafe_size);
+        write(canvas + 0x90, original_padding);
         write(scene_canvas + 0x58, scene_target);
         write(scene_canvas + 0x7c, mib_hud_field<uint8_t, 0x7c>(render));
         write(scene_canvas + 0xa4, mib_hud_field<uint8_t, 0xa4>(render));
-        write(scene_canvas + 0xa8, original_size);
+        write(scene_canvas + 0xa8, original_parent_size);
     }};
     draw->redirected = true;
     write(canvas + 0x30, std::array{static_cast<float>(window.width), static_cast<float>(window.height)});
     write(canvas + 0x40, window);
     write(canvas + 0x88, window);
+    write(canvas + 0x90, std::array<int32_t, 4>{});
+    // Drop the view origin and safe-zone offsets; the layer covers the whole window.
+    for (int32_t i = 1; i < transform_count; ++i) {
+        write(transforms + i * sizeof(hud_layer::Transform), original_transforms[0]);
+    }
     write(scene_canvas + 0x58, target->render_target);
     write(scene_canvas + 0xa4, uint8_t{1}); // Canvas tiles write alpha.
     write(scene_canvas + 0xa8, window);
@@ -23800,8 +23827,12 @@ void canvas_hud_post_render_hook(void* hud) {
         [](uintptr_t address, auto& out) { return safe_read_value(address, out); },
         [](uintptr_t address, size_t size) { return is_writable_process_range(address, size); });
     flush(draw->canvas, false);
-    SPDLOG_INFO_ONCE("[CanvasHUD] Moved the HUD from the left eye ({}x{}) to the UI layer ({}x{}); groups={} blends={}",
-        eye.width, eye.height, window.width, window.height, hud_elements, changed);
+    const bool padded = original_padding != std::array<int32_t, 4>{};
+    static std::array<bool, 2> logged{};
+    if (!std::exchange(logged[padded], true)) {
+        SPDLOG_INFO("[CanvasHUD] Moved the HUD from the left eye ({}x{}, safe zone={}) to the UI layer ({}x{}); groups={} blends={}",
+            original_size.width, original_size.height, padded, window.width, window.height, hud_elements, changed);
+    }
 }
 
 // Hooks PostRender on the class of the HUD that the engine is about to draw.
