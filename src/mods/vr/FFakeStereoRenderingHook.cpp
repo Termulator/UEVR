@@ -97,6 +97,7 @@
 #include "UE59Slate.hpp"
 #include "UE59ViewExtension.hpp"
 #include "MibChaseHud.hpp"
+#include "CanvasHud.hpp"
 #include <sdk/FMalloc.hpp>
 
 #include <sdk/UGameplayStatics.hpp>
@@ -23361,15 +23362,66 @@ uintptr_t mib_hud_image_base() {
     return base;
 }
 
+// Engine functions used to move a canvas HUD to the UI layer; null when this is
+// not a supported game or any signature is missing or ambiguous.
+const uevr::canvas_hud::Layout* canvas_hud_layout() {
+    namespace hud = uevr::canvas_hud;
+    static const auto layout = []() -> std::optional<hud::Layout> {
+        const auto module = utility::get_executable();
+        const auto path = utility::get_module_pathw(module);
+        if (!path || !hud::executable_matches(*path)) { return std::nullopt; }
+        if (!sdk::ue59::reviewed_runtime()) {
+            SPDLOG_WARN("[CanvasHUD] Not a reviewed UE5.9.0 build; keeping the original HUD draw");
+            return std::nullopt;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(module);
+        const auto size = utility::get_module_size(module).value_or(0);
+        const auto find = [&](const char* name, const char* signature) -> uintptr_t {
+            const auto match = utility::scan(base, size, std::string{signature});
+            if (!match || !is_executable_process_range(*match, 0x40) ||
+                utility::scan(*match + 1, base + size - *match - 1, std::string{signature}).has_value())
+            {
+                SPDLOG_WARN("[CanvasHUD] {} was not found exactly once; keeping the original HUD draw", name);
+                return 0;
+            }
+            return *match;
+        };
+        const auto call = find("AHUD::PostRender call", hud::post_render_call);
+        const auto flush = call ? find("FCanvas::Flush_GameThread", hud::flush_canvas) : 0;
+        const auto batched = flush ? find("batched canvas item", hud::batched_render) : 0;
+        const auto rdg = batched ? find("FRenderTarget RDG accessor", hud::render_target_rdg) : 0;
+        if (!rdg) { return std::nullopt; }
+
+        hud::Layout result{};
+        result.post_render_return = call + hud::post_render_return;
+        result.my_hud_offset = *reinterpret_cast<const uint32_t*>(call + hud::my_hud_displacement);
+        result.flush_canvas = flush;
+        result.batched_render = batched;
+        result.render_target_rdg = rdg;
+        // Without these the UI texture keeps the generic rooting used by other games.
+        const auto set_root = find("root flag setter", hud::set_root_flags);
+        const auto clear_root = set_root ? find("root flag clearer", hud::clear_root_flags) : 0;
+        if (clear_root) {
+            result.set_root_flags = set_root - hud::set_root_flags_entry;
+            result.clear_root_flags = clear_root - hud::clear_root_flags_entry;
+        }
+        SPDLOG_INFO("[CanvasHUD] Located HUD call={:x} MyHUD=+0x{:x} flush={:x} batch={:x} rdg={:x} native_root={}",
+            call, result.my_hud_offset, flush, batched, rdg, result.set_root_flags != 0);
+        return result;
+    }();
+    return layout ? &*layout : nullptr;
+}
+
 bool mib_hud_set_native_root(const sdk::object_liveness::Identity& identity, bool root) {
     const auto base = mib_hud_image_base();
-    if (base == 0 || !GameThreadWorker::get().is_same_thread() ||
+    const auto* const generic = base == 0 ? canvas_hud_layout() : nullptr;
+    if ((base == 0 && (generic == nullptr || generic->set_root_flags == 0)) || !GameThreadWorker::get().is_same_thread() ||
         !sdk::is_current_object(identity))
     {
         return false;
     }
     auto* const array = sdk::FUObjectArray::get();
-    if (reinterpret_cast<uintptr_t>(array) != base + mib_hud::object_array_rva ||
+    if (array == nullptr || (base != 0 && reinterpret_cast<uintptr_t>(array) != base + mib_hud::object_array_rva) ||
         !sdk::FUObjectArray::uses_ue58_chunked_layout() || !sdk::FUObjectArray::uses_flags_and_refcount_layout() ||
         sdk::FUObjectArray::get_item_distance() != 0x18 || sdk::FUObjectArray::get_item_flags_offset() != 0)
     {
@@ -23385,9 +23437,11 @@ bool mib_hud_set_native_root(const sdk::object_liveness::Identity& identity, boo
         return !root; // Do not assume ownership of an already rooted object.
     }
     using RootFlags = bool (*)(sdk::FUObjectItem*, uint32_t);
-    const auto function = root ? mib_hud::set_root_flags_rva : mib_hud::clear_root_flags_rva;
+    const auto function = generic != nullptr
+        ? (root ? generic->set_root_flags : generic->clear_root_flags)
+        : base + (root ? mib_hud::set_root_flags_rva : mib_hud::clear_root_flags_rva);
     // Unlike a raw item flag write, this schedules the root-cache update.
-    return reinterpret_cast<RootFlags>(base + function)(item, mib_hud::root_set_flag) &&
+    return reinterpret_cast<RootFlags>(function)(item, mib_hud::root_set_flag) &&
         reinterpret_cast<uintptr_t>(item->get_object()) == identity.object &&
         bool(item->get_flags() & mib_hud::root_set_flag) == root;
 }
@@ -23598,6 +23652,190 @@ void FFakeStereoRenderingHook::mib_chase_draw_hud_hook(void* hud) {
     reinterpret_cast<void (*)(sdk::FCanvas*, bool)>(base + mib_hud::flush_canvas_rva)(draw->canvas, false);
     SPDLOG_INFO_ONCE("[MIBChase][HUD] Routed ChaseHUD from eye canvas {}x{} to owned window UI {}x{}",
         eye.width, eye.height, window.width, window.height);
+}
+
+namespace {
+// One hook per HUD class; the game swaps classes between menus and flight.
+std::unordered_map<uintptr_t, std::unique_ptr<PointerHook>> canvas_hud_hooks{};
+thread_local MibHudDraw* canvas_hud_draw{};
+
+void canvas_hud_post_render_hook(void* hud) {
+    const auto call_original = [&] {
+        uintptr_t table{};
+        std::memcpy(&table, hud, sizeof(table));
+        const auto hook = canvas_hud_hooks.find(table + uevr::canvas_hud::post_render_slot);
+        if (hook != canvas_hud_hooks.end()) {
+            hook->second->get_original<void (*)(void*)>()(hud);
+        }
+    };
+    const auto* const layout = canvas_hud_layout();
+    auto* const draw = canvas_hud_draw;
+    if (layout == nullptr || draw == nullptr || draw->redirected || !GameThreadWorker::get().is_same_thread() ||
+        reinterpret_cast<uintptr_t>(_ReturnAddress()) != layout->post_render_return)
+    {
+        call_original();
+        return;
+    }
+
+    const auto wait = [&](const char* reason) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[CanvasHUD] Keeping the HUD in the scene: {}", reason);
+        call_original();
+    };
+    const auto scene_canvas = reinterpret_cast<uintptr_t>(draw->canvas);
+    const auto scene_target = reinterpret_cast<uintptr_t>(draw->viewport);
+    uintptr_t canvas{}, owner_canvas{}, view{};
+    std::array<std::byte, 0x90> ui{};
+    std::array<std::byte, 0xd0> render{};
+    if (!safe_read_value(reinterpret_cast<uintptr_t>(hud) + 0x2f8, canvas) || canvas == 0 ||
+        !safe_read_value(canvas, ui) || !safe_read_value(canvas + 0x2e8, owner_canvas) || owner_canvas != scene_canvas ||
+        !safe_read_value(canvas + 0x2f0, view) || view == 0 || !safe_read_value(scene_canvas, render))
+    {
+        wait("the HUD does not own the current viewport canvas");
+        return;
+    }
+
+    const auto hwnd = g_framework->get_window();
+    DWORD pid{};
+    RECT client{};
+    if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId() ||
+        IsIconic(hwnd) || !GetClientRect(hwnd, &client) || client.left != 0 || client.top != 0)
+    {
+        wait("no current game-window extent");
+        return;
+    }
+    const mib_hud::Extent window{static_cast<int32_t>(client.right), static_cast<int32_t>(client.bottom)};
+    const auto& vr = VR::get();
+    const mib_hud::Extent eye{static_cast<int32_t>(vr->get_hmd_width()), static_cast<int32_t>(vr->get_hmd_height())};
+    const auto original_size = mib_hud_field<mib_hud::Extent, 0x40>(ui);
+    const auto original_clip = mib_hud_field<std::array<float, 2>, 0x30>(ui);
+    const auto canvas_rect = mib_hud_field<mib_hud::Rect, 0x38>(render);
+    const auto scissor = mib_hud_field<mib_hud::Rect, 0x48>(render);
+    const auto queued = mib_hud_field<int32_t, 0xc8>(render);
+    const auto transforms = mib_hud_field<uintptr_t, 0x28>(render);
+    const auto transform_count = mib_hud_field<int32_t, 0x30>(render);
+    mib_hud::Rect view_rect{};
+    mib_hud::Matrix bottom{}, top{};
+    const bool readable = safe_read_value(view + 0x3a0, view_rect) && transforms != 0 && transform_count == 2 &&
+        safe_read_value(transforms, bottom) && safe_read_value(transforms + 0x90, top);
+    const bool geometry = readable &&
+        mib_hud::can_redirect(window, original_size, eye, canvas_rect, scissor, view_rect, 0,
+            mib_hud_field<uintptr_t, 0x60>(render) != 0) &&
+        mib_hud_field<std::array<float, 2>, 0x28>(ui) == std::array<float, 2>{} &&
+        original_clip == std::array{static_cast<float>(eye.width), static_cast<float>(eye.height)} &&
+        mib_hud_field<mib_hud::Extent, 0x88>(ui) == original_size &&
+        mib_hud_field<mib_hud::Extent, 0xa8>(render) == original_size &&
+        mib_hud::window_projection(bottom, top, window);
+    const bool state = mib_hud_field<uintptr_t, 0x58>(render) == scene_target &&
+        (mib_hud_field<uint32_t, 0x78>(render) & 3) == 3 && queued >= 0 &&
+        mib_hud_field<uint8_t, 0x98>(render) == 1 && mib_hud_field<uint8_t, 0xa2>(render) == 1 &&
+        mib_hud_field<uint8_t, 0xa3>(render) == 0 && mib_hud_field<int32_t, 0xb0>(render) == 0 &&
+        mib_hud_field<int16_t, 0xb8>(render) == -1;
+    if (!geometry || !state ||
+        !is_writable_process_range(canvas, ui.size()) || !is_writable_process_range(scene_canvas, render.size()))
+    {
+        SPDLOG_INFO_EVERY_N_SEC(5,
+            "[CanvasHUD] Keeping the HUD in the scene: geometry={} state={} window={}x{} eye={}x{} canvas={}x{} clip={}x{} "
+            "rect=[{},{},{},{}] scissor=[{},{},{},{}] view=[{},{},{},{}] transforms={} queued={} target_is_viewport={} "
+            "flags={:x} stereo={}/{} linear={} mode={} pass={}",
+            geometry, state, window.width, window.height, eye.width, eye.height, original_size.width, original_size.height,
+            original_clip[0], original_clip[1], canvas_rect.left, canvas_rect.top, canvas_rect.right, canvas_rect.bottom,
+            scissor.left, scissor.top, scissor.right, scissor.bottom,
+            view_rect.left, view_rect.top, view_rect.right, view_rect.bottom, transform_count, queued,
+            mib_hud_field<uintptr_t, 0x58>(render) == scene_target, mib_hud_field<uint32_t, 0x78>(render),
+            mib_hud_field<uint8_t, 0x98>(render), mib_hud_field<uint8_t, 0xa2>(render),
+            mib_hud_field<uint8_t, 0xa3>(render), mib_hud_field<int32_t, 0xb0>(render), mib_hud_field<int16_t, 0xb8>(render));
+        call_original();
+        return;
+    }
+
+    auto* const rtm = g_hook->get_render_target_manager();
+    const char* reason = "the viewport render-target manager is unavailable";
+    const auto target = rtm != nullptr
+        ? rtm->try_retain_mib_hud_target(window.width, window.height, reason) : std::nullopt;
+    if (!target || target->render_target == scene_target) {
+        wait(target ? "the dedicated UI target aliases the scene" : reason);
+        return;
+    }
+
+    const auto flush = reinterpret_cast<void (*)(sdk::FCanvas*, bool)>(layout->flush_canvas);
+    if (queued > 0) {
+        // Anything queued before the HUD belongs to the scene target.
+        flush(draw->canvas, false);
+        int32_t remaining{};
+        if (!safe_read_value(scene_canvas + 0xc8, remaining) || remaining != 0) {
+            wait("earlier scene canvas work is still queued");
+            return;
+        }
+    }
+
+    const auto write = [](uintptr_t address, const auto& value) {
+        std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
+    };
+    utility::ScopeGuard restore{[&] {
+        write(canvas + 0x30, original_clip);
+        write(canvas + 0x40, original_size);
+        write(canvas + 0x88, original_size);
+        write(scene_canvas + 0x58, scene_target);
+        write(scene_canvas + 0x7c, mib_hud_field<uint8_t, 0x7c>(render));
+        write(scene_canvas + 0xa4, mib_hud_field<uint8_t, 0xa4>(render));
+        write(scene_canvas + 0xa8, original_size);
+    }};
+    draw->redirected = true;
+    write(canvas + 0x30, std::array{static_cast<float>(window.width), static_cast<float>(window.height)});
+    write(canvas + 0x40, window);
+    write(canvas + 0x88, window);
+    write(scene_canvas + 0x58, target->render_target);
+    write(scene_canvas + 0xa4, uint8_t{1}); // Canvas tiles write alpha.
+    write(scene_canvas + 0xa8, window);
+    call_original();
+
+    int32_t hud_elements{};
+    if (!safe_read_value(scene_canvas + 0xc8, hud_elements) || hud_elements <= 0) { return; }
+    const auto current = rtm->try_retain_mib_hud_target(window.width, window.height, reason);
+    if (!current || current->owner != target->owner || current->render_target != target->render_target) {
+        // The engine's normal flush draws the queued items into the scene instead.
+        return;
+    }
+    const auto changed = uevr::canvas_hud::write_layer_alpha(scene_canvas, layout->batched_render,
+        [](uintptr_t address, auto& out) { return safe_read_value(address, out); },
+        [](uintptr_t address, size_t size) { return is_writable_process_range(address, size); });
+    flush(draw->canvas, false);
+    SPDLOG_INFO_ONCE("[CanvasHUD] Moved the HUD from the left eye ({}x{}) to the UI layer ({}x{}); groups={} blends={}",
+        eye.width, eye.height, window.width, window.height, hud_elements, changed);
+}
+
+// Hooks PostRender on the class of the HUD that the engine is about to draw.
+bool prepare_canvas_hud_hook() {
+    const auto* const layout = canvas_hud_layout();
+    if (layout == nullptr || !mib_hud_native_mode() || !GameThreadWorker::get().is_same_thread()) { return false; }
+    const auto controller = sdk::UGameplayStatics::get() != nullptr && sdk::UEngine::get() != nullptr
+        ? sdk::UGameplayStatics::get()->get_player_controller(sdk::UEngine::get()->get_world(), 0) : nullptr;
+    uintptr_t hud{}, table{}, function{};
+    if (controller == nullptr ||
+        !safe_read_value(reinterpret_cast<uintptr_t>(controller) + layout->my_hud_offset, hud) || hud == 0 ||
+        !safe_read_value(hud, table) ||
+        utility::get_module_within(table).value_or(nullptr) != utility::get_executable())
+    {
+        return false;
+    }
+    const auto slot = table + uevr::canvas_hud::post_render_slot;
+    if (canvas_hud_hooks.contains(slot)) { return true; }
+    if (!safe_read_value(slot, function) ||
+        utility::get_module_within(function).value_or(nullptr) != utility::get_executable() ||
+        !is_executable_process_range(function, 1))
+    {
+        return false;
+    }
+    try {
+        canvas_hud_hooks.emplace(slot, std::make_unique<PointerHook>(
+            reinterpret_cast<void**>(slot), reinterpret_cast<void*>(&canvas_hud_post_render_hook)));
+        SPDLOG_INFO("[CanvasHUD] Hooked PostRender for HUD class table {:x}", table);
+        return true;
+    } catch (const std::exception& e) {
+        SPDLOG_WARN("[CanvasHUD] Keeping the original HUD draw: {}", e.what());
+        return false;
+    }
+}
 }
 
 namespace {
@@ -23841,6 +24079,13 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 MibHudDraw draw{viewport, canvas};
                 auto* const previous = std::exchange(mib_hud_draw, &draw);
                 utility::ScopeGuard restore{[&] { mib_hud_draw = previous; }};
+                g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
+            } else if (viewport != nullptr && canvas != nullptr && g_framework->is_game_data_intialized() &&
+                prepare_canvas_hud_hook())
+            {
+                MibHudDraw draw{viewport, canvas};
+                auto* const previous = std::exchange(canvas_hud_draw, &draw);
+                utility::ScopeGuard restore{[&] { canvas_hud_draw = previous; }};
                 g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
             } else {
                 g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
@@ -44594,10 +44839,12 @@ VRRenderTargetManager_Base::try_retain_mib_hud_target(uint32_t width, uint32_t h
     const auto base = mib_hud_image_base();
     uintptr_t resource_table{}, table{}, register_rdg{}, d3d_resource{}, native{};
     reason = "the UI resource does not expose MIB's owned FRenderTarget RDG contract";
-    if (base == 0 || !safe_read_value(identity.resource, resource_table) ||
-        !safe_read_value(target, table) || table != base + mib_hud::render_target_vtable_rva ||
+    const auto* const generic = base == 0 ? canvas_hud_layout() : nullptr;
+    if ((base == 0 && generic == nullptr) || !safe_read_value(identity.resource, resource_table) ||
+        !safe_read_value(target, table) || (base != 0 && table != base + mib_hud::render_target_vtable_rva) ||
         !safe_read_value(table + mib_hud::render_target_rdg_slot * sizeof(void*), register_rdg) ||
-        !mib_hud::owned_canvas_target(base, resource_table, table, register_rdg))
+        (generic != nullptr ? register_rdg != generic->render_target_rdg
+                            : !mib_hud::owned_canvas_target(base, resource_table, table, register_rdg)))
     {
         return std::nullopt;
     }
@@ -44679,7 +44926,8 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
         }
         auto* world_context = static_cast<sdk::UObject*>(world);
         const bool mib = mib_hud_image_base() != 0;
-        if (pbz_ue574_dx12_runtime() || mib) {
+        const bool canvas_hud = canvas_hud_layout() != nullptr;
+        if (pbz_ue574_dx12_runtime() || mib || canvas_hud) {
             world_context = engine->get_property<sdk::UObject*>(L"GameInstance");
             if (world_context == nullptr) {
                 fail("persistent GameInstance is not ready");
@@ -44688,7 +44936,7 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
         }
         auto owner = std::shared_ptr<UE58UITextureOwner>{new UE58UITextureOwner{}, &UE58UITextureOwner::retire};
         const float clear_color[4]{};
-        // Use a persistent context for PBZ and MIB across map changes; retain other titles'
+        // Use a persistent context for PBZ, MIB and canvas HUDs across map changes; retain other titles'
         // existing Outer, format and flags.
         // This engine call can flush rendering, so no lifecycle/worker lock is held.
         auto* texture = kismet->create_render_target_2d(
@@ -44705,7 +44953,15 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
             }
             owner->mib_root = observed->identity;
             SPDLOG_INFO("[MIBChase][HUD] Registered UI owner with native GC for generation {}", ticket->generation);
+        } else if (const auto observed = canvas_hud ? sdk::observe_uobject(texture) : std::nullopt;
+            observed && mib_hud_set_native_root(observed->identity, true))
+        {
+            owner->mib_root = observed->identity;
+            SPDLOG_INFO("[CanvasHUD] Registered UI owner with native GC for generation {}", ticket->generation);
         } else {
+            if (canvas_hud) {
+                SPDLOG_WARN("[CanvasHUD] Native UI root was not established; the HUD stays in the scene");
+            }
             root_dedicated_ui_texture(texture);
         }
         owner->rooted = true;
