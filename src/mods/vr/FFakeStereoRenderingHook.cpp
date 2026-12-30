@@ -36916,6 +36916,20 @@ void FFakeStereoRenderingHook::slate_output_texture_register_hook_impl(safetyhoo
         rtm != nullptr &&
         (ui_target == nullptr || ui_target == rtm->get_render_target()) &&
         original != nullptr &&
+        original != rtm->get_render_target() &&
+        supports_the_sinking_city_2_ue58_dx12_owned_ui_target())
+    {
+        // Before stereo starts, this is the window-sized 2D frame with the scene
+        // in it, and there is no VR scene target yet to recognize that by. Its
+        // R10G10B10A2 format also skips the per-frame UI clear, so adopting it
+        // leaves that frame under the UI for good. Wait for the owned target.
+        SPDLOG_INFO_ONCE(
+            "[TheSinkingCity2][SlateUI] Not adopting SlateOutputTexture {:x} as the UI layer; waiting for the owned UI target",
+            reinterpret_cast<uintptr_t>(original));
+    } else if (ue58 &&
+        rtm != nullptr &&
+        (ui_target == nullptr || ui_target == rtm->get_render_target()) &&
+        original != nullptr &&
         original != rtm->get_render_target())
     {
         original_desc = ue55_try_get_d3d12_desc(original, "UE5.8 original SlateOutputTexture");
