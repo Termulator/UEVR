@@ -2002,6 +2002,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/CVarDiagnostics.hpp"
 	"src/mods/vr/CVarExistingPriority.hpp"
 	"src/mods/vr/CVarManager.hpp"
+	"src/mods/vr/CanvasHud.hpp"
 	"src/mods/vr/CompatibilityPolicy.hpp"
 	"src/mods/vr/ControllerTouchBindings.hpp"
 	"src/mods/vr/D3D11Component.hpp"
