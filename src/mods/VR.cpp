@@ -2115,44 +2115,80 @@ TheSinkingCity2BinkUiDecision evaluate_the_sinking_city_2_bink_ui(sdk::UGameEngi
     static constexpr std::wstring_view expected_player_name =
         L"/NarrationFeatures/VideoStarterBinkPlayer.VideoStarterBinkPlayer";
 
-    sdk::UObject* visible_widget{};
-    for (auto* widget : get_live_objects_by_class_name(widget_class_name)) {
-        const auto in_viewport = call_object_bool_function(widget, L"IsInViewport");
-        const auto visible = call_object_bool_function(widget, L"IsVisible");
-        const bool is_visible = visible.has_value() ? *visible : in_viewport.value_or(false);
-
-        if (is_visible) {
-            visible_widget = widget;
-            break;
-        }
-    }
-
-    if (visible_widget == nullptr) {
-        return {};
-    }
-
+    // Look at the player first. Its class is native, so the lookup is always cached. The widget class is only
+    // loaded around movies, and find_uobject does not remember misses: asking for it during gameplay walked the
+    // whole object array (140k objects, ~145 ms) on the game thread at every 250 ms sample.
+    sdk::UObject* movie_player{};
+    TheSinkingCity2BinkUiDecision decision{};
     for (auto* player : get_live_objects_by_class_name(player_class_name)) {
         const auto player_name = player->get_full_name();
         if (player_name.find(expected_player_name) == std::wstring::npos) {
             continue;
         }
 
-        TheSinkingCity2BinkUiDecision decision{};
-        decision.widget = get_log_object_name(visible_widget);
+        movie_player = player;
         decision.player = utility::narrow(player_name);
-        decision.initialized = call_object_bool_function(player, L"IsInitialized");
-        decision.playing = call_object_bool_function(player, L"IsPlaying");
-        decision.paused = call_object_bool_function(player, L"IsPaused");
+        break;
+    }
 
-        const auto url = read_mixtape_bink_url(player);
-        if (url.has_value()) {
-            decision.url = utility::narrow(*url);
+    // Only called from the pre-engine tick.
+    static constexpr auto min_widget_class_retry = std::chrono::milliseconds(250);
+    static constexpr auto max_widget_class_retry = std::chrono::milliseconds(8000);
+    static auto widget_class_retry = min_widget_class_retry;
+    static std::chrono::steady_clock::time_point next_widget_class_lookup{};
+
+    const auto reset_widget_class_retry = []() {
+        widget_class_retry = min_widget_class_retry;
+        next_widget_class_lookup = {};
+    };
+
+    if (movie_player == nullptr) {
+        reset_widget_class_retry();
+        return {};
+    }
+
+    decision.initialized = call_object_bool_function(movie_player, L"IsInitialized");
+    const auto url = read_mixtape_bink_url(movie_player);
+    if (url.has_value()) {
+        decision.url = utility::narrow(*url);
+    }
+
+    // Visibility and initialization intentionally keep the layer active
+    // while Bink is paused; IsPlaying alone drops out on pause screens.
+    if (!decision.initialized.value_or(false) ||
+        !url.has_value() || !contains_case_insensitive(*url, L".bk2"))
+    {
+        reset_widget_class_retry();
+        return {};
+    }
+
+    // A movie is open but its widget class may not be loaded yet (or at all): back off between failed lookups.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_widget_class_lookup) {
+        return {};
+    }
+
+    if (sdk::find_uobject<sdk::UClass>(widget_class_name) == nullptr) {
+        next_widget_class_lookup = std::chrono::steady_clock::now() + widget_class_retry;
+        widget_class_retry = std::min(widget_class_retry * 2, max_widget_class_retry);
+        return {};
+    }
+
+    reset_widget_class_retry();
+
+    for (auto* widget : get_live_objects_by_class_name(widget_class_name)) {
+        const auto in_viewport = call_object_bool_function(widget, L"IsInViewport");
+        const auto visible = call_object_bool_function(widget, L"IsVisible");
+        const bool is_visible = visible.has_value() ? *visible : in_viewport.value_or(false);
+
+        if (!is_visible) {
+            continue;
         }
 
-        // Visibility and initialization intentionally keep the layer active
-        // while Bink is paused; IsPlaying alone drops out on pause screens.
-        decision.active = decision.initialized.value_or(false) &&
-                          url.has_value() && contains_case_insensitive(*url, L".bk2");
+        decision.widget = get_log_object_name(widget);
+        decision.playing = call_object_bool_function(movie_player, L"IsPlaying");
+        decision.paused = call_object_bool_function(movie_player, L"IsPaused");
+        decision.active = true;
         return decision;
     }
 
